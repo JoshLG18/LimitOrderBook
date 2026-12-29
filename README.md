@@ -84,6 +84,8 @@ LimitOrderBook/
 │   ├── trade.h           # Trade struct
 │   ├── orderbook.h       # Core matching engine
 │   └── analytics.h       # VWAP, latency, spread tracking
+├── bench/
+│   └── benchmark.cpp     # Single-threaded throughput / latency benchmark
 ├── tests/
 │   └── tests.cpp         # Catch2 unit tests
 ├── CMakeLists.txt
@@ -164,9 +166,42 @@ Current test coverage:
 
 ---
 
+## Benchmark
+
+Single-threaded, 1,000,000 operations generated up front from a fixed seed (`std::mt19937_64`, seed 42): 70% limit orders, 10% market orders, 20% cancellations (700,363 / 99,904 / 199,733). Limit prices are normally distributed (σ = 25 ticks) around 100.00, so a share of them cross the spread; each run produces 626,294 trades. Cancels target a random previously issued limit order ID, so some hit orders that have already filled.
+
+Each run uses a fresh book and two passes over the same operations: one for throughput (clock read around the whole loop) and one for latency (clock read around each operation). Console output is suppressed during timing. One untimed warm-up run is followed by 5 timed runs; the figures below are the median of those 5.
+
+**Results** (Apple M6, 12 cores; Apple clang 21.0.0; macOS, Darwin 27.0.0; `-O3 -DNDEBUG`):
+
+| Metric                | Median of 5 runs |
+| --------------------- | ---------------- |
+| Throughput            | 4.53 M orders/s  |
+| Latency p50           | 42 ns            |
+| Latency p99           | 5.6 µs           |
+
+Per-run range: 4.27–4.55 M orders/s; p50 42 ns in every run; p99 5.63–5.67 µs.
+
+Caveats:
+- Latency covers one `addOrder` / `cancelOrder` call (cancellations included) and uses `std::chrono::steady_clock`, whose tick on this machine is ~42 ns. The p50 is therefore one clock tick, i.e. "under about 83 ns", not a precise 42 ns.
+- The book's own `std::cout` calls in `cancelOrder` are neutralised by setting `badbit` on `std::cout`, not by editing the book. This skips formatting and writing, but a few cheap stream checks remain in the timed path.
+- Results come from one machine, one synthetic workload and no CPU pinning. Treat them as indicative, not as exchange-realistic.
+
+**Reproduce:**
+
+```bash
+cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release
+cmake --build build-release --target benchmark
+./build-release/benchmark
+```
+
+The tests target is only built when Catch2 is found (via vcpkg); the benchmark does not need it.
+
+---
+
 ## Roadmap
 
 - [ ] Input validation (reject negative prices, zero quantities, duplicate IDs)
 - [ ] File-based order feed (CSV replay mode)
-- [ ] Latency benchmark (orders/second throughput measurement)
+- [x] Latency benchmark (orders/second throughput measurement)
 - [ ] Order book snapshot at point in time
