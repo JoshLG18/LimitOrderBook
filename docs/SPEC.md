@@ -1,6 +1,27 @@
 # Mini Exchange: Design Spec
 
-Status: **draft**. Section 10 lists the decisions still open.
+Status: **draft for review**. Section 14 lists the decisions still open.
+
+**Contents**
+
+1. [Goal](#1-goal)
+2. [Architecture](#2-architecture)
+3. [Class overview](#3-class-overview)
+4. [Shared types](#4-shared-types)
+5. [Order book](#5-order-book)
+6. [Exchange core](#6-exchange-core)
+7. [How an order is processed](#7-how-an-order-is-processed)
+8. [Data structures and complexity](#8-data-structures-and-complexity)
+9. [Invariants](#9-invariants)
+10. [Daemon](#10-daemon)
+11. [MCP adapter](#11-mcp-adapter)
+12. [Testing](#12-testing)
+13. [Milestones and AI-assisted workflow](#13-milestones-and-ai-assisted-workflow)
+14. [Open decisions](#14-open-decisions)
+
+If you only have time for part of this, read sections 3, 6, 7 and 9. Everything else depends on them.
+
+---
 
 ## 1. Goal
 
@@ -12,7 +33,21 @@ It is finished when:
 2. No sequence of requests can create or destroy cash or shares, or make a balance negative.
 3. Replaying a recorded session reproduces exactly the same events.
 
-**Not in scope:** real money or market data, short selling, margin, fees, order types beyond limit and market, multiple machines.
+**Not in scope:** real money or market data, short selling, margin, fees, order types beyond limit and market, changing a resting order (cancel and resubmit instead), multiple machines, Windows support for the daemon.
+
+### Terms
+
+| Term | Meaning |
+|---|---|
+| Tick | Smallest price step. 100 ticks = 1.00. |
+| Resting order | An order waiting in the book |
+| Maker / taker | In a trade, the maker's order was resting and the taker's order just arrived |
+| Reservation | Cash or shares set aside for an open order, so they cannot be spent twice |
+| Command | A request that can change state (submit, cancel, deposit) |
+| Query | A request that only reads state |
+| Event | A record of something that happened (accepted, filled, cancelled) |
+
+---
 
 ## 2. Architecture
 
@@ -21,167 +56,821 @@ AI agent A ──stdio── MCP adapter A ──┐
 AI agent B ──stdio── MCP adapter B ──┤ TCP, localhost only
 person ───── terminal client ────────┤ one JSON message per line
                                      ▼
-                   ┌───────── exchange daemon (C++) ──────────┐
-                   │ Gateway ──> Queue ──> Exchange ──> Books │
-                   │ I/O         one       accounts,  one per │
-                   │ threads     order     risk       symbol  │
-                   │               ▲          │               │
-                   │             bots         └─> events, log │
-                   └──────────────────────────────────────────┘
+          ┌──────────────── exchange daemon (C++) ────────────────┐
+          │ TcpServer ──> BlockingQueue ──> Engine ──> Exchange   │
+          │ one thread    commands and      one thread   │        │
+          │ per client    queries             │          ▼        │
+          │                    ▲              │       OrderBook   │
+          │                BotRunner          ▼       per symbol  │
+          │                             CommandLog, EventStore    │
+          └───────────────────────────────────────────────────────┘
 ```
 
 | Component | Language | Job |
 |---|---|---|
 | `OrderBook` | C++ | Matching only. Knows nothing about accounts or networking. |
 | `Exchange` | C++ | Accounts, reservations, order ownership, events. No I/O, threads or clocks. |
-| Daemon | C++ | Sockets, login, rate limits, command queue, log, bots. |
-| MCP adapter | Python | Turns MCP tool calls into daemon requests. No trading logic or stored state. |
+| Daemon | C++ | Sockets, login, rate limits, queue, log, bots. |
+| MCP adapter | Python | Turns MCP tool calls into daemon requests. No trading logic. |
 
 **Why the adapter is a separate process.** With MCP's stdio transport, each AI client launches its own server process. An exchange inside that process would give every agent a private market. The daemon holds the one shared market, and each agent gets its own small adapter.
 
 **Why the adapter is Python.** MCP has official SDKs for Python and several other languages, but not C++. Hand-writing the protocol in C++ would mean tracking spec changes for no benefit to the exchange.
 
-**Why one matching thread.** All commands pass through one queue, so the exchange and books need no locks and the outcome depends only on command order.
+**Why one engine thread.** All commands and queries pass through one queue to one thread. `Exchange` and `OrderBook` therefore need no locks, and the outcome depends only on command order.
 
-## 3. Exchange core
+---
 
-### Types
+## 3. Class overview
 
-- Prices and cash are `int64_t` ticks (100 ticks = 1.00). There is no floating point in the core.
-- Limits: price at most 100,000,000 ticks, quantity at most 1,000,000. This keeps `price * quantity` well inside `int64_t`.
-- The exchange assigns order IDs, starting at 1 and never reusing them.
+Indentation shows ownership.
 
-### Commands
+```
+Exchange                        the whole market; the only class that moves money
+├── Market (one per symbol)
+│   ├── OrderBook               existing class; matches orders
+│   └── recent TradePrints
+├── Account (one per trader)
+│   ├── Balance                 cash
+│   ├── Balance (one per symbol) shares
+│   ├── open order IDs
+│   └── recent client order IDs
+└── OpenOrder (one per live order)   who owns it and what it has reserved
 
-| Command | Fields |
-|---|---|
-| `Submit` | account, client order ID, symbol, side, type, price, quantity |
-| `Cancel` | account, order ID |
-| `OpenAccount`, `Deposit`, `AddSymbol`, `Halt`, `Resume` | admin only |
+Engine                          runs on its own thread
+├── Exchange
+├── CommandLog                  every command, written before it is applied
+└── EventStore                  recent private events per account
 
-### Events
+TcpServer
+└── Session (one per client)
+    ├── LineReader
+    └── RateLimiter
 
-Every event has an increasing sequence number.
-
-| Event | Visible to |
-|---|---|
-| `Accepted`, `Rejected`, `Cancelled` | the account that sent the command |
-| `Fill` (order ID, price, quantity, maker or taker) | each account in the trade, one event each |
-| `TradePrint` (symbol, price, quantity, aggressor side) | everyone, without account IDs |
-
-### Reservations
-
-Each account has *available* and *reserved* amounts for cash and for each symbol.
-
-| Step | Buyer | Seller |
-|---|---|---|
-| Limit order accepted | reserve `limit price * quantity` cash | reserve `quantity` shares |
-| Fill at price `p` | release `limit price * filled`, pay `p * filled`, receive shares | give up reserved shares, receive `p * filled` cash |
-| Cancelled | release what is still reserved | release what is still reserved |
-
-A market buy has no limit price. Before matching, the exchange calculates the exact cost of the quantity available to buy, up to the quantity requested, and rejects the order if the account cannot pay it. Nothing can change between the check and the match because there is one thread.
-
-### Rules
-
-- A repeated client order ID from the same account returns the original result and does not place a second order. AI agents retry after timeouts, so this prevents double orders.
-- Only an order's owner can cancel it. Another account gets the same `UNKNOWN_ORDER` error as for an ID that does not exist.
-- An account may trade with itself in v1. Balances are unaffected, but it can inflate volume. Blocking it means changing the matching loop, so it is deferred.
-- A halted exchange rejects new orders but still accepts cancels.
-
-### Reject reasons
-
-`UNKNOWN_SYMBOL`, `INVALID_PRICE`, `INVALID_QUANTITY`, `INSUFFICIENT_CASH`, `INSUFFICIENT_SHARES`, `NO_LIQUIDITY`, `UNKNOWN_ORDER`, `HALTED`, `RATE_LIMITED`
-
-### Changes needed in `OrderBook`
-
-1. `depth(n)`: total quantity at the best `n` prices on each side. Read-only.
-2. `costToBuy(quantity)`: cost and available quantity for a market buy. Read-only.
-3. A way to hand trades to the caller without keeping them forever. The `trades` vector grows without limit, which a long-running daemon cannot allow. Needed by milestone 3; until then the exchange reads new entries from `getTrades()`.
-
-## 4. Invariants
-
-These define "correct". Tests check them after every command in long random sequences.
-
-1. Total cash and total shares per symbol change only through admin deposits.
-2. No available or reserved amount is ever negative.
-3. An account's reserved amounts equal the sum required by its open orders.
-4. An order is open in `Exchange` exactly when it is resting in its `OrderBook`.
-5. The best bid is below the best ask whenever both exist.
-6. The same commands in the same order produce the same events.
-
-Wall-clock timestamps and latency are excluded from events, because they would break invariant 6.
-
-## 5. Daemon protocol
-
-One JSON object per line over TCP, bound to `127.0.0.1`. The first message must log in:
-
-```json
-{"op":"login","token":"..."}
-{"op":"submit","client_id":"a-17","symbol":"ACME","side":"buy","type":"limit","price":10100,"qty":10}
-{"ok":true,"order_id":42,"status":"PARTIAL","filled":4,"remaining":6,"fills":[{"price":10050,"qty":4}]}
+BotRunner
+└── Strategy (MarketMaker, RandomTrader)
 ```
 
-- The account comes from the token. Requests never contain an account ID.
-- Malformed or oversized lines (over 64 KB) get an error, never a crash.
-- Commands are written to the log before they are applied. Tokens are never logged.
+| Class | Responsible for | Must not |
+|---|---|---|
+| `OrderBook` | Price-time priority matching | Know who owns an order |
+| `Balance` | Available and reserved amounts of one asset | Go negative |
+| `Account` | One trader's balances and order IDs | Decide whether an order is valid |
+| `Exchange` | Validation, reservations, settlement, events | Do I/O, read a clock, use threads or floating point |
+| `Engine` | Running commands one at a time, in order | Contain trading rules |
+| `CommandLog` | Saving and reloading commands | Interpret them |
+| `EventStore` | Letting a trader catch up on their events | Show one trader's events to another |
+| `Session` | One client's connection, login and rate limit | Touch `Exchange` directly |
+| `Strategy` | Deciding what a bot does next | Have access other traders lack |
 
-## 6. MCP tools
+---
+
+## 4. Shared types
+
+File: `include/types.h`
+
+```cpp
+#include <cstdint>
+#include <string>
+
+using Ticks     = int64_t;      // price or cash; 100 ticks = 1.00
+using Quantity  = int64_t;      // number of shares
+using OrderId   = int;          // same type as the existing Order::id
+using AccountId = int;
+using SeqNo     = uint64_t;     // position of an event in the event stream
+using Symbol    = std::string;  // 1-8 characters, A-Z and 0-9
+
+inline constexpr Ticks    kMaxPrice       = 10'000'000;   // 100,000.00
+inline constexpr Quantity kMaxQuantity    = 100'000;      // per order
+inline constexpr int64_t  kMaxTotalSupply = 1'000'000'000'000'000'000;  // all cash, or all shares of one symbol
+inline constexpr size_t   kMaxOpenOrders  = 200;          // per account
+```
+
+**Why these limits.** The largest order is worth `10^7 * 10^5 = 10^12` ticks, far inside `int64_t` (about `9.2 * 10^18`). Capping the total supply means no balance can overflow either, because trading never increases the total. The existing `Analytics::totalValueTicks` is a running sum, so it could overflow, but only after about 9 million trades of the maximum size.
+
+**Why ticks and not `double`.** Money must add up exactly. This matches the existing book.
+
+---
+
+## 5. Order book
+
+File: `include/orderbook.h` (existing). Matching does not change. These members are added:
+
+```cpp
+// Added to class OrderBook
+struct DepthLevel { Ticks price; Quantity quantity; int orderCount; };
+struct Depth      { std::vector<DepthLevel> bids, asks; };   // best price first
+struct BuyQuote   { Quantity available; Ticks cost; };
+
+OrderBook() = default;
+OrderBook(const OrderBook&) = delete;
+OrderBook& operator=(const OrderBook&) = delete;
+
+Depth    depth(size_t levels) const;           // best `levels` prices on each side
+BuyQuote costToBuy(Quantity wanted) const;     // walks the asks without changing them
+void     drainTrades(std::vector<Trade>& out); // hands over trades since the last call
+```
+
+| Addition | Why |
+|---|---|
+| `depth` | The book can currently only print itself. Returns ticks, unlike `getBestBid`, which returns `double`. |
+| `costToBuy` | A market buy has no price, so its cost must be known before matching |
+| `drainTrades` | `trades` currently grows forever. This clears `out` and swaps the two vectors, so memory is reused. The CLI never calls it and behaves as before. |
+| Copying disabled | `orderIndex` holds iterators into the book's own lists. A copied book's iterators would point into the *original*, so a cancel on the copy would corrupt memory. |
+
+Existing data structures, unchanged:
+
+| Data | Structure | Why |
+|---|---|---|
+| Bids, asks | `std::map<price, Level>` (bids sorted high to low) | Best price is always `begin()` |
+| Orders at one price | `std::list<Order>` | First in, first out, and removing from the middle keeps other iterators valid |
+| Order lookup | `std::unordered_map<id, Locator>` | Finds an order to cancel without scanning |
+
+---
+
+## 6. Exchange core
+
+Files: `include/account.h`, `include/commands.h`, `include/events.h`, `include/exchange.h`, `src/exchange.cpp`
+
+### 6.1 `Balance`
+
+The amount of one asset, split into what can be used and what is set aside.
+
+```cpp
+class Balance {
+public:
+    int64_t available() const { return available_; }
+    int64_t reserved()  const { return reserved_; }
+    int64_t total()     const { return available_ + reserved_; }
+
+    void credit(int64_t amount);         // available += amount
+    bool reserve(int64_t amount);        // available -> reserved; false if not enough
+    void release(int64_t amount);        // reserved -> available
+    void spendReserved(int64_t amount);  // reserved -= amount; it now belongs to someone else
+
+private:
+    int64_t available_ = 0;
+    int64_t reserved_  = 0;
+};
+```
+
+Money can only move through these four methods, so there are only four places to check for mistakes. `reserve` can fail in normal use and returns `false`. Releasing or spending more than is reserved is a bug in the exchange, so those throw `std::logic_error`.
+
+### 6.2 `Command`
+
+```cpp
+#include <variant>
+
+struct SubmitOrder {
+    AccountId   account;
+    std::string clientOrderId;   // chosen by the trader; makes retries safe
+    Symbol      symbol;
+    OrderSide   side;
+    OrderType   type;
+    Ticks       price;           // 0 for market orders
+    Quantity    quantity;
+    bool operator==(const SubmitOrder&) const = default;
+};
+struct CancelOrder   { AccountId account; OrderId order; };
+
+// Admin only
+struct AddSymbol     { Symbol symbol; };
+struct OpenAccount   { std::string name; };
+struct DepositCash   { AccountId account; Ticks amount; };
+struct DepositShares { AccountId account; Symbol symbol; Quantity amount; };
+struct SetHalted     { bool halted; };
+
+using Command = std::variant<SubmitOrder, CancelOrder, AddSymbol, OpenAccount,
+                             DepositCash, DepositShares, SetHalted>;
+```
+
+**Why a `std::variant`.** The set of commands is fixed and small. A variant can be logged and replayed as a plain value, and with `std::visit` the compiler reports any command that is not handled. A class hierarchy would need heap allocation and virtual methods for no gain.
+
+### 6.3 Results
+
+```cpp
+#include <optional>
+#include <vector>
+
+enum class RejectReason {
+    UNKNOWN_ACCOUNT, UNKNOWN_SYMBOL, UNKNOWN_ORDER,
+    INVALID_SYMBOL, INVALID_PRICE, INVALID_QUANTITY, INVALID_AMOUNT, INVALID_CLIENT_ID,
+    INSUFFICIENT_CASH, INSUFFICIENT_SHARES, NO_LIQUIDITY,
+    CLIENT_ID_REUSED, TOO_MANY_OPEN_ORDERS, SYMBOL_EXISTS, HALTED
+};
+
+struct Reject {
+    RejectReason reason;
+    int64_t required  = 0;   // set for INSUFFICIENT_*, so the error can say by how much
+    int64_t available = 0;
+};
+
+struct Execution { Ticks price; Quantity quantity; };
+
+struct SubmitResult {
+    std::optional<Reject>  reject;
+    OrderId                order = 0;
+    OrderStatus            status = OrderStatus::PENDING;
+    Quantity               filled = 0;
+    Quantity               remaining = 0;       // resting (limit) or cancelled (market)
+    std::vector<Execution> executions;
+    bool                   duplicate = false;   // a retry; this is the original result
+};
+struct CancelResult { std::optional<Reject> reject; Quantity cancelled = 0; };
+struct AdminResult  { std::optional<Reject> reject; AccountId account = 0; };
+
+using CommandResult = std::variant<SubmitResult, CancelResult, AdminResult>;
+```
+
+Rejections are normal outcomes, so they are return values. Exceptions are only for bugs. `OrderStatus` is the existing enum.
+
+### 6.4 `Event`
+
+```cpp
+enum class Liquidity    { MAKER, TAKER };
+enum class CancelReason { REQUESTED, MARKET_REMAINDER };
+
+struct OrderAccepted  { OrderId order; SubmitOrder request; };
+struct OrderRejected  { SubmitOrder request; Reject reject; };
+struct OrderFilled    { OrderId order; Symbol symbol; OrderSide side; Ticks price;
+                        Quantity quantity; Quantity remaining; Liquidity liquidity; };
+struct OrderCancelled { OrderId order; Symbol symbol; Quantity quantity; CancelReason reason; };
+struct Deposited      { std::optional<Symbol> symbol; int64_t amount; };   // no symbol means cash
+struct TradePrint     { Symbol symbol; Ticks price; Quantity quantity; OrderSide aggressor; };
+struct SymbolAdded    { Symbol symbol; };
+struct HaltChanged    { bool halted; };
+
+struct Event {
+    SeqNo seq;                          // 1, 2, 3, ... with no gaps
+    std::optional<AccountId> audience;  // empty means public
+    std::variant<OrderAccepted, OrderRejected, OrderFilled, OrderCancelled,
+                 Deposited, TradePrint, SymbolAdded, HaltChanged> body;
+};
+```
+
+| Event | Seen by |
+|---|---|
+| `OrderAccepted`, `OrderRejected`, `OrderCancelled`, `Deposited` | the account concerned |
+| `OrderFilled` | one event for each side, each seen only by its own account |
+| `TradePrint`, `SymbolAdded`, `HaltChanged` | everyone. Never contain account or order IDs. |
+
+Events contain no wall-clock time or latency, because those differ between runs and would break replay. The daemon adds a time separately.
+
+### 6.5 `OpenOrder` and `Account`
+
+```cpp
+#include <deque>
+#include <set>
+#include <unordered_map>
+
+struct OpenOrder {
+    OrderId   id;
+    AccountId account;
+    Symbol    symbol;
+    OrderSide side;
+    OrderType type;
+    Ticks     limitPrice;   // 0 for market orders
+    Quantity  original;
+    Quantity  remaining;
+    int64_t   reserved;     // cash for a buy, shares for a sell
+};
+
+struct Account {
+    AccountId   id;
+    std::string name;
+    Balance     cash;
+    std::unordered_map<Symbol, Balance> shares;
+    std::set<OrderId> openOrders;   // sorted, so listings are oldest first
+
+    // Accepted orders by client order ID, for recognising retries. Limited to the latest 1,000.
+    struct Remembered { SubmitOrder request; SubmitResult result; };
+    std::unordered_map<std::string, Remembered> recentClientIds;
+    std::deque<std::string> clientIdAge;   // oldest first, for eviction
+};
+```
+
+`Order` and `OpenOrder` overlap on purpose. `Order` is what the book needs to match; `OpenOrder` is what the exchange needs to settle. Keeping them separate keeps ownership and money out of the book. Invariant 4 checks they agree.
+
+### 6.6 `Exchange`
+
+```cpp
+#include <functional>
+#include <map>
+
+struct Market {
+    OrderBook            book;
+    std::optional<Ticks> lastPrice;
+    Quantity             volume = 0;
+    std::deque<TradePrint> recentTrades;   // latest 1,000
+};
+
+struct MarketSummary {
+    Symbol symbol;
+    std::optional<Ticks> lastPrice, bestBid, bestAsk;
+    Quantity volume;
+};
+struct AccountSnapshot {
+    AccountId id;
+    std::string name;
+    Balance cash;
+    std::map<Symbol, Balance> shares;
+};
+
+class Exchange {
+public:
+    using EventHandler = std::function<void(const Event&)>;
+    explicit Exchange(EventHandler onEvent);
+
+    // Commands. apply() calls the matching method below; the log and replay use it.
+    CommandResult apply(const Command& command);
+    SubmitResult  submit(const SubmitOrder& request);
+    CancelResult  cancel(const CancelOrder& request);
+    AdminResult   addSymbol(const AddSymbol& request);
+    AdminResult   openAccount(const OpenAccount& request);
+    AdminResult   depositCash(const DepositCash& request);
+    AdminResult   depositShares(const DepositShares& request);
+    AdminResult   setHalted(const SetHalted& request);
+
+    // Queries. Results are copies, so they stay valid after later commands.
+    std::vector<MarketSummary>       markets() const;
+    std::optional<OrderBook::Depth>  depth(const Symbol& symbol, size_t levels) const;
+    std::vector<TradePrint>          recentTrades(const Symbol& symbol, size_t limit) const;
+    std::optional<AccountSnapshot>   account(AccountId id) const;
+    std::vector<OpenOrder>           openOrders(AccountId id) const;
+    bool                             halted() const { return halted_; }
+
+    // For tests: describes the first broken invariant, or returns nothing.
+    std::optional<std::string> findBrokenInvariant() const;
+
+private:
+    std::optional<Reject> validate(const Account& account, const SubmitOrder& request) const;
+    std::optional<Reject> reserveFor(Account& account, const SubmitOrder& request, int64_t& reserved);
+    void settle(const Trade& trade, OrderId taker, const Symbol& symbol);
+    void applyFill(OpenOrder& order, Ticks price, Quantity quantity);
+    void closeOrder(OrderId id);        // releases what is left and forgets the order
+    void remember(Account& account, const SubmitOrder& request, const SubmitResult& result);
+    void emit(std::optional<AccountId> audience, decltype(Event::body) body);
+
+    std::map<Symbol, Market>               markets_;
+    std::unordered_map<AccountId, Account> accounts_;
+    std::unordered_map<OrderId, OpenOrder> openOrders_;
+
+    Ticks                                  totalCash_ = 0;     // sum of all deposits
+    std::map<Symbol, Quantity>             totalShares_;
+
+    std::vector<Trade> tradeBuffer_;    // reused for every order
+    EventHandler       onEvent_;
+    OrderId            nextOrderId_   = 1;
+    AccountId          nextAccountId_ = 1;
+    SeqNo              nextSeq_       = 1;
+    bool               halted_        = false;
+};
+```
+
+The event handler must not call back into `Exchange`, because it runs in the middle of a command.
+
+---
+
+## 7. How an order is processed
+
+### 7.1 `submit`
+
+1. **Find the account.** If there is none: `UNKNOWN_ACCOUNT`.
+2. **Check for a retry.** If the client order ID was used before:
+   - with the same request, return the original result with `duplicate = true` and do nothing else;
+   - with a different request, reject with `CLIENT_ID_REUSED`.
+3. **Validate.** Halted, client order ID (1-64 printable characters, no spaces), symbol, quantity, price (limit orders), number of open orders.
+4. **Reserve** (table below). If the balance is too small, reject.
+5. **Record.** Assign the order ID, store an `OpenOrder`, emit `OrderAccepted`.
+6. **Match.** Call `book.addOrder`, then `book.drainTrades`.
+7. **Settle** each trade in order.
+8. **Finish.** A limit remainder keeps resting with its reservation. A market remainder emits `OrderCancelled` and its reservation is released.
+9. **Remember** the client order ID and return the result.
+
+Every check comes before step 5, so a rejected order changes no balance or book. From step 5 onwards nothing can fail except through a bug.
+
+Rejected orders are not remembered, so a trader can fix the problem and reuse the ID.
+
+| Order | Reserved in step 4 |
+|---|---|
+| Limit buy | `price * quantity` cash |
+| Market buy | the exact cost from `costToBuy(quantity)`. `NO_LIQUIDITY` if there are no asks. |
+| Limit sell | `quantity` shares |
+| Market sell | `quantity` shares. `NO_LIQUIDITY` if there are no bids. |
+
+The market buy cost cannot change between steps 4 and 6, because only one thread changes the book.
+
+### 7.2 `settle`
+
+For a trade of `q` shares at price `p`:
+
+| | Buyer | Seller |
+|---|---|---|
+| Cash | `spendReserved(p * q)`. For a limit buy, also `release((limit - p) * q)`. | `credit(p * q)` |
+| Shares | `credit(q)` | `spendReserved(q)` |
+
+Then reduce `remaining` and `reserved` on both `OpenOrder`s; emit `OrderFilled` to the maker, `OrderFilled` to the taker, and a public `TradePrint`; and close any order with nothing remaining.
+
+### 7.3 `cancel`
+
+1. Find the `OpenOrder`. If it does not exist **or belongs to someone else**, reject with `UNKNOWN_ORDER`. Using one reason for both avoids revealing other traders' order IDs.
+2. Remove it from the book, release its reservation, emit `OrderCancelled`.
+
+Cancelling works while the exchange is halted, so traders can always reduce their risk.
+
+### 7.4 Worked example
+
+Alice has 2,000.00 cash. Bob has 10 ACME shares.
+
+| Step | Alice available | Alice reserved | Alice shares | Bob cash | Bob shares (available + reserved) |
+|---|---|---|---|---|---|
+| Start | 2,000.00 | 0.00 | 0 | 0.00 | 10 + 0 |
+| Bob: limit sell 4 @ 100.50 | 2,000.00 | 0.00 | 0 | 0.00 | 6 + 4 |
+| Alice: limit buy 10 @ 101.00, reserved | 990.00 | 1,010.00 | 0 | 0.00 | 6 + 4 |
+| Trade: 4 @ 100.50 | 992.00 | 606.00 | 4 | 402.00 | 6 + 0 |
+| Alice cancels the remaining 6 | 1,598.00 | 0.00 | 4 | 402.00 | 6 + 0 |
+
+In the trade, 404.00 of Alice's reservation is used: 402.00 goes to Bob and 2.00 returns to her, because she traded at a better price than her limit. Total cash is 2,000.00 and total shares are 10 at every step.
+
+### 7.5 Self-trades
+
+An account may trade with itself in v1. Balances stay correct, but the trade adds to public volume. Blocking it means changing the matching loop, so it is deferred.
+
+---
+
+## 8. Data structures and complexity
+
+| Data | Structure | Why this one |
+|---|---|---|
+| Markets | `std::map<Symbol, Market>` | Few symbols, listed in the same order every time. Entries never move, which `OrderBook` needs because it cannot be copied. |
+| Accounts | `std::unordered_map<AccountId, Account>` | Found by ID on every order |
+| Open orders | `std::unordered_map<OrderId, OpenOrder>` | Found by ID for both sides of every trade |
+| An account's order IDs | `std::set<OrderId>` | Sorted listing and cheap removal; at most 200 entries |
+| Client order IDs | `unordered_map` + `deque` | Fast lookup, with the oldest removed first |
+| Recent trades and events | `std::deque` | Add at the back and drop from the front in O(1) |
+| Commands and events | `std::variant` | Fixed set of types, stored by value |
+| Commands waiting | `BlockingQueue` (`deque` + mutex) | Simple and fast enough here. AI agents take seconds to act. |
+
+`P` = price levels, `T` = trades caused, `L` = levels viewed, `K` = orders in those levels. Hash lookups are average case.
+
+| Operation | Cost |
+|---|---|
+| Submit an order that rests | O(log P) |
+| Submit an order that trades | O(T), plus O(log P) for each level it empties |
+| Submit a market buy | as above, doubled by the `costToBuy` walk |
+| Cancel | O(log P) |
+| View depth | O(L + K) |
+| View account or open orders | O(size of the result) |
+
+Costs from per-account sets are left out, as those are capped at 200 entries.
+
+**Determinism rule.** Never let the iteration order of an `unordered_map` affect events or results, because it can differ between platforms. Use it for lookup only, or sort first.
+
+---
+
+## 9. Invariants
+
+These define "correct". `findBrokenInvariant()` checks 1-5, and tests call it after every command in long random sequences.
+
+1. **Conservation.** The sum of all accounts' cash equals `totalCash_`, and the same holds for each symbol's shares.
+2. **No negatives.** No available or reserved amount is below zero.
+3. **Reservations match.** Each account's reserved cash and shares equal the sum of `reserved` over its open orders. For a resting buy, `reserved == limitPrice * remaining`; for a resting sell, `reserved == remaining`.
+4. **Exchange and book agree.** An order is in `openOrders_` exactly when it is resting in its book. Total quantities match.
+5. **The book is not crossed.** The best bid is below the best ask when both exist.
+6. **Determinism.** The same commands in the same order produce the same events.
+
+---
+
+## 10. Daemon
+
+Files: `include/daemon/*.h`, `src/daemon/*.cpp`, `apps/exchanged.cpp`
+
+### 10.1 Threads
+
+| Thread | Count | Does |
+|---|---|---|
+| Engine | 1 | Everything involving `Exchange`, `CommandLog` and `EventStore` |
+| Accept | 1 | Accepts connections |
+| Session | 1 per client, at most 64 | Reads a request, waits for the answer, sends it |
+| Bots | 1 | Runs each strategy on a timer |
+
+Only the queue is shared between threads. One thread per client is simpler than asynchronous I/O and is enough for a few dozen traders.
+
+### 10.2 Classes
+
+```cpp
+#include <chrono>
+#include <condition_variable>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <thread>
+
+using WallTime = std::chrono::system_clock::time_point;
+
+// Thread-safe queue with a maximum size.
+template <typename T>
+class BlockingQueue {
+public:
+    explicit BlockingQueue(size_t capacity) : capacity_(capacity) {}
+    bool             tryPush(T item);   // false if full or closed
+    std::optional<T> pop();             // waits; empty once closed and drained
+    void             close();
+private:
+    std::mutex mutex_;
+    std::condition_variable notEmpty_;
+    std::deque<T> items_;
+    size_t capacity_;
+    bool closed_ = false;
+};
+
+// Append-only file, one JSON command per line.
+class CommandLog {
+public:
+    struct Record { uint64_t number; WallTime time; Command command; };
+    explicit CommandLog(const std::filesystem::path& path);
+    std::vector<Record> readAll();       // removes an incomplete last line left by a crash
+    Record append(const Command& command, WallTime time);  // flushed before returning
+private:
+    std::filesystem::path path_;
+    std::ofstream out_;
+    uint64_t nextNumber_ = 1;
+};
+
+// The latest private events for each account.
+class EventStore {
+public:
+    struct Stored { Event event; WallTime time; };
+    struct Page {
+        std::vector<Stored> events;
+        bool missed;   // some events after `after` are too old to return
+        bool more;     // ask again from the last event returned
+    };
+    explicit EventStore(size_t perAccount = 10'000) : perAccount_(perAccount) {}
+    void add(const Event& event, WallTime time);   // ignores public events
+    Page after(AccountId account, SeqNo after, size_t limit) const;
+private:
+    struct History { std::deque<Stored> events; SeqNo lastDropped = 0; };
+    std::unordered_map<AccountId, History> histories_;
+    size_t perAccount_;
+};
+
+struct ListMarkets   {};
+struct GetDepth      { Symbol symbol; size_t levels; };
+struct GetTrades     { Symbol symbol; size_t limit; };
+struct GetAccount    { AccountId account; };
+struct GetOpenOrders { AccountId account; };
+struct GetEvents     { AccountId account; SeqNo after; size_t limit; };
+using Query = std::variant<ListMarkets, GetDepth, GetTrades, GetAccount, GetOpenOrders, GetEvents>;
+
+using QueryResult = std::variant<std::vector<MarketSummary>, std::optional<OrderBook::Depth>,
+                                 std::vector<TradePrint>, std::optional<AccountSnapshot>,
+                                 std::vector<OpenOrder>, EventStore::Page>;
+using Request  = std::variant<Command, Query>;
+using Response = std::variant<CommandResult, QueryResult>;
+
+// Owns the exchange and the only thread that touches it.
+class Engine {
+public:
+    explicit Engine(const std::filesystem::path& logPath);   // replays any existing log
+    ~Engine();                                               // stops and joins the thread
+    std::optional<std::future<Response>> send(Request request);  // empty if the queue is full
+private:
+    struct Work { Request request; std::promise<Response> reply; };
+    void run();
+    Response handle(const Request& request);
+
+    CommandLog          log_;
+    EventStore          events_;
+    WallTime            commandTime_{};   // time given to events from the current command
+    Exchange            exchange_;
+    BlockingQueue<Work> queue_{1024};
+    std::thread         thread_;          // last, so it starts after everything else exists
+};
+
+// Token bucket: allows short bursts, limits the long-run rate.
+class RateLimiter {
+public:
+    using Clock = std::chrono::steady_clock;
+    RateLimiter(double perSecond, double burst) : perSecond_(perSecond), burst_(burst), tokens_(burst) {}
+    bool allow(Clock::time_point now);
+private:
+    double perSecond_, burst_, tokens_;
+    std::optional<Clock::time_point> last_;
+};
+
+// Splits incoming bytes into lines.
+class LineReader {
+public:
+    enum class Status { LINE, CLOSED, TOO_LONG };
+    explicit LineReader(int socket) : socket_(socket) {}
+    Status next(std::string& line);   // lines over 64 KB are TOO_LONG
+private:
+    int socket_;
+    std::string buffer_;
+};
+
+// One connected client.
+class Session {
+public:
+    Session(int socket, Engine& engine, const std::unordered_map<std::string, AccountId>& tokens);
+    void run();    // returns when the client disconnects
+private:
+    std::string handleLine(const std::string& line);
+    int socket_;
+    LineReader reader_;
+    Engine& engine_;
+    const std::unordered_map<std::string, AccountId>& tokens_;
+    std::optional<AccountId> account_;   // empty until logged in
+    RateLimiter limiter_{10, 20};
+};
+
+class TcpServer {
+public:
+    TcpServer(uint16_t port, Engine& engine, std::unordered_map<std::string, AccountId> tokens);
+    void run();    // accepts on 127.0.0.1 until stopped
+    void stop();
+private:
+    int listenSocket_ = -1;
+    Engine& engine_;
+    std::unordered_map<std::string, AccountId> tokens_;
+    std::mutex sessionsMutex_;
+    std::list<std::thread> sessions_;
+};
+
+// What a bot sees: the same information any trader can request.
+struct BotView {
+    MarketSummary market;
+    AccountSnapshot account;
+    std::vector<OpenOrder> openOrders;
+};
+
+class Strategy {
+public:
+    virtual ~Strategy() = default;
+    virtual std::vector<Command> onTick(const BotView& view, std::mt19937_64& rng) = 0;
+};
+class MarketMaker  : public Strategy { public: std::vector<Command> onTick(const BotView&, std::mt19937_64&) override; };
+class RandomTrader : public Strategy { public: std::vector<Command> onTick(const BotView&, std::mt19937_64&) override; };
+```
+
+`Strategy` uses virtual methods, unlike commands and events, because new strategies should be easy to add without changing existing code.
+
+**MarketMaker:** each tick, cancels its old quotes and places a buy just below and a sell just above a reference price (the last price, or a configured starting price). It shifts both quotes down when it holds too many shares and up when it holds too few.
+
+**RandomTrader:** each tick, with some probability, sends a small random buy or sell near the current price.
+
+### 10.3 Startup, logging and recovery
+
+- **Config file** (JSON, never committed): port, symbols, accounts with starting balances and tokens, bots.
+- **First start:** the log is empty, so the daemon turns the config into admin commands and logs them like any others.
+- **Later starts:** the daemon replays the log to rebuild the market, and does not apply starting balances again.
+- **Each command** is written and flushed to the log, then applied, then answered. If the write fails, the daemon stops instead of continuing without a record.
+- **After a crash,** a trader may not know whether their last order went through. Retrying with the same client order ID gives the correct answer.
+- Flushing protects against the daemon crashing, but not against power loss. That is acceptable for a simulation.
+- Queries are not logged. Bot orders are logged like anyone else's, so replay does not need the bots to run.
+
+`apps/replay.cpp` applies a log to a new `Exchange` and compares the events with those saved from the original run.
+
+### 10.4 Protocol
+
+One JSON object per line over TCP. Prices are in ticks. Each request has an `id`, which the reply repeats.
+
+```json
+{"id":1,"op":"login","token":"..."}
+{"id":1,"ok":true,"account":3}
+
+{"id":2,"op":"submit","client_order_id":"a-17","symbol":"ACME","side":"buy","type":"limit","price":10100,"quantity":10}
+{"id":2,"ok":true,"order":42,"status":"partial","filled":4,"remaining":6,"executions":[{"price":10050,"quantity":4}],"duplicate":false}
+
+{"id":3,"op":"submit","client_order_id":"a-18","symbol":"ACME","side":"buy","type":"limit","price":10100,"quantity":900}
+{"id":3,"ok":false,"error":"INSUFFICIENT_CASH","required":9090000,"available":99200}
+```
+
+Operations: `login`, `submit`, `cancel`, `markets`, `depth`, `trades`, `account`, `open_orders`, `events`.
+
+As well as the `RejectReason` values, the daemon can return `BAD_REQUEST`, `NOT_LOGGED_IN`, `BAD_TOKEN`, `RATE_LIMITED` and `BUSY` (queue full). These are produced before a request reaches `Exchange`, so they are not logged and create no events.
+
+- The account always comes from the login token. A request cannot name another account.
+- Admin commands are not available over the network. They come only from the config file and the daemon's own console.
+- Malformed input gets an error reply. An over-long line also closes the connection.
+
+---
+
+## 11. MCP adapter
+
+Files: `mcp/server.py`, `mcp/client.py`, `mcp/money.py`
+
+| Module | Contents |
+|---|---|
+| `money.py` | `parse_price("101.50") -> 10150` and `format_price(10150) -> "101.50"`, using `Decimal` |
+| `client.py` | `ExchangeClient`: `connect()`, `request(op, **fields)`, `close()` |
+| `server.py` | One function per tool, plus error messages |
+
+If a request times out, `ExchangeClient` closes the connection and reconnects, so a late reply cannot be mistaken for the answer to the next request.
+
+### Tools
 
 | Tool | Arguments | Returns |
 |---|---|---|
-| `list_symbols` | none | symbols, last price, best bid and ask, halted or not |
-| `get_order_book` | `symbol`, `levels` (default 5) | price and quantity per level |
-| `get_recent_trades` | `symbol`, `limit` | public trades |
+| `list_symbols` | none | symbols, last price, best bid and ask, volume, halted or not |
+| `get_order_book` | `symbol`, `levels` (default 5, max 20) | price, quantity and order count per level |
+| `get_recent_trades` | `symbol`, `limit` (default 20, max 100) | public trades, newest first |
 | `get_account` | none | available and reserved cash and shares |
 | `get_open_orders` | none | open orders with remaining quantity |
-| `get_my_events` | `after_seq` | the account's events since that number |
-| `place_order` | `client_order_id`, `symbol`, `side`, `type`, `quantity`, `limit_price` | status, order ID, fills |
+| `get_my_events` | `after_seq`, `limit` (default 50, max 200) | the account's events, and whether any were missed |
+| `place_order` | `client_order_id`, `symbol`, `side`, `type`, `quantity`, `limit_price` | order ID, status, executions |
 | `cancel_order` | `order_id` | quantity cancelled |
 
-Rules for designing the tools:
+### Rules for the tools
 
-- **Prices are decimal strings** such as `"101.50"`. The adapter converts them exactly and rejects more than two decimals. Ticks stay internal, since an agent could easily mistake 10150 for a price of 10,150.
-- **Errors say what to do next.** For example: `INSUFFICIENT_CASH: order needs 1010.00, available 640.00`.
-- **Results are small.** Depth and history have maximum sizes, so a call cannot flood an agent's context.
-- **Agents poll.** An agent acts only when it is running, so `get_my_events` lets it catch up on fills since its last turn.
-- **No admin tools.** Agents cannot create money, open accounts or halt the market.
-- The adapter logs to stderr only. In stdio mode, stdout must contain nothing but MCP messages.
+- **Prices are decimal strings** such as `"101.50"`. More than two decimals is an error. Ticks stay internal, since an agent could easily read 10150 as a price of 10,150.
+- **Errors say what to do next.** For example: `INSUFFICIENT_CASH: this order needs 90900.00 but only 992.00 is available. Reduce the quantity or price, or cancel an open order.`
+- **Results are small,** so a call cannot flood an agent's context.
+- **Agents poll.** An agent acts only when it is running, so `get_my_events` lets it catch up since its last turn.
+- **Logs go to stderr.** In stdio mode, stdout must contain nothing but MCP messages.
 
-## 7. Agent safety and fairness
+### Safety and fairness
 
 - The daemon enforces every limit. The adapter and the agent's prompt are not trusted to.
-- Each account has a rate limit and a maximum number of open orders.
-- The adapter reads its token from an environment variable and never returns it in a tool result.
-- No text written by one trader is ever shown to another, so one agent cannot inject instructions into another through the market. Client order IDs are returned only to their owner.
-- Bots act on a configurable timer (default once per second). An AI agent takes seconds to decide, and faster bots would make every price it reads out of date.
+- The adapter reads its token from an environment variable and never includes it in a result.
+- No text written by one trader is shown to another, so one agent cannot inject instructions into another through the market. Client order IDs are returned only to their owner.
+- Bots act once per second by default. An AI agent takes seconds to decide, and faster bots would make every price it reads out of date.
 
-## 8. Milestones
+---
 
-Each milestone is one branch and one review, and leaves the project working.
+## 12. Testing
+
+| Level | What is tested |
+|---|---|
+| `Balance` | Each method, exact limits, and errors on misuse |
+| `OrderBook` additions | `depth` ordering and totals; `costToBuy` equals what a market buy then pays; `drainTrades` returns each trade once |
+| `Exchange` examples | Section 7.4 step by step, and every `RejectReason` |
+| `Exchange` random | 100,000 random commands per seed, checking invariants 1-5 after each |
+| Second implementation | Random orders give the same trades from `OrderBook` and from a deliberately simple version that scans a plain list |
+| Replay | Same log, same events. Also with the last line cut short. |
+| Daemon | Malformed JSON, huge lines, disconnecting mid-request, many clients at once |
+| Adapter | Price conversion, error messages, timeouts, each tool against a real daemon |
+
+Cases that are easy to miss:
+
+- A buy that fills at several prices, all better than its limit
+- A market buy for more shares than are on offer
+- A market buy that can afford the first price level but not the second
+- Two orders that together cost more than the account has
+- An account trading with itself
+- Cancelling an order that is partly filled, already filled, or someone else's
+- A retry after the original order has filled
+- A sell of shares already reserved by another sell
+
+Builds use address and undefined-behaviour sanitizers in CI, and the thread sanitizer for the daemon.
+
+---
+
+## 13. Milestones and AI-assisted workflow
+
+### File layout
+
+```
+include/   order.h  trade.h  orderbook.h  analytics.h          existing
+           types.h  account.h  commands.h  events.h  exchange.h
+           daemon/
+src/       main.cpp (existing CLI)  exchange.cpp  daemon/
+apps/      exchanged.cpp  replay.cpp  terminal.cpp
+mcp/       server.py  client.py  money.py
+tests/     tests.cpp (existing)  exchange_tests.cpp  daemon_tests.cpp
+docs/      SPEC.md
+```
+
+### Milestones
+
+Each milestone is one review and leaves the project working.
 
 | # | Deliverable | Done when |
 |---|---|---|
-| 0 | CI and `AGENTS.md` | Every push builds and runs the tests, including with address and undefined-behaviour sanitizers |
-| 1 | `Exchange` core and the two read-only `OrderBook` methods | Invariants 1-5 hold over 100,000 random commands on several fixed seeds |
-| 2 | Command log and replay tool | A recorded session replays to identical events |
-| 3 | Daemon, terminal client, bounded trade history | Two terminals trade with each other; malformed input is survived; thread sanitizer is clean |
-| 4 | MCP adapter | An agent can read the market, trade, and see its fills using only the tools |
-| 5 | Bots: one market maker, one random trader | A market runs unattended for an hour with all invariants intact |
+| 0 | CI and `AGENTS.md` | Every push builds and runs the tests, with and without sanitizers |
+| 1a | `types.h` and the `OrderBook` additions | New tests pass; the benchmark is no slower than normal variation |
+| 1b | `Balance`, `Account`, `Exchange` | Every example in section 7 passes; invariants 1-5 hold in the random tests |
+| 2 | `CommandLog` and `replay` | A recorded session replays to identical events |
+| 3 | `Engine`, `TcpServer`, `terminal` | Two terminals trade with each other; malformed input is survived; thread sanitizer is clean |
+| 4 | MCP adapter | An agent can read the market, trade and see its fills using only the tools |
+| 5 | Bots | A market runs unattended for an hour with all invariants intact |
 | 6 | Agent demo | Two AI agents trade in one market, and a report shows each one's profit and loss |
 
 Later: live display, self-trade prevention, turn-based mode for repeatable agent comparisons, flat tick-indexed book.
 
-## 9. AI-assisted development workflow
+### Workflow
 
-The spec and invariants are the source of truth. AI writes much of the code; a person owns the design and decides what is correct.
+This spec is the source of truth. AI writes much of the code; a person owns the design and decides what is correct. For each milestone:
 
-For each milestone:
-
-1. **Agree the interface.** Write the header and get it reviewed before any implementation.
+1. **Agree the interface.** Write the headers and get them reviewed before any implementation.
 2. **Write tests first**, from this spec and not from the implementation.
 3. **Implement** in small commits until the tests pass.
-4. **Review.** A person reads the diff, and a fresh AI session with no memory of writing the code reviews it against this spec.
-5. **Update this spec** if the design changed, in the same branch.
+4. **Review.** A person reads the diff, and a fresh AI session that did not write the code reviews it against this spec.
+5. **Update this spec** in the same branch if the design changed.
 
 Rules for coding agents, to go in `AGENTS.md`:
 
@@ -192,17 +881,20 @@ Rules for coding agents, to go in `AGENTS.md`:
 - Run the full build and tests before saying a task is done, and report failures as they are.
 - Rerun the benchmark after any `OrderBook` change and report before and after.
 
-Matching, reservations and settlement deserve the closest human review. As an extra check, tests compare `OrderBook` with a deliberately simple second implementation that scans a plain list of orders. An error has to be made in both to go unnoticed.
+`submit`, `settle` and `Balance` deserve the closest human review, because every money bug would be there.
 
 **Example task prompt**
 
-> Implement milestone 1 from `docs/SPEC.md`. Start with `include/exchange.h` containing the interface only, then stop for review. Do not implement anything from later milestones.
+> Implement milestone 1b from `docs/SPEC.md`. Start with the headers only, then stop for review. Do not implement anything from later milestones.
 
-## 10. Open decisions
+---
 
-| # | Question | Default in this spec |
-|---|---|---|
-| 1 | MCP adapter language | Python with the official SDK |
-| 2 | Continuous or turn-based market | Continuous with slow bots; turn-based later |
-| 3 | What agents trade on | Order book only. With no news or underlying value, prices are just supply and demand. Simulated news or a hidden fair value would make agent behaviour more interesting. |
-| 4 | C++ JSON library | nlohmann/json, used only in the daemon and log |
+## 14. Open decisions
+
+| # | Question | Default in this spec | Decide by |
+|---|---|---|---|
+| 1 | MCP adapter language | Python with the official SDK | Milestone 4 |
+| 2 | Continuous or turn-based market | Continuous with slow bots; turn-based later | Milestone 5 |
+| 3 | What agents trade on | Order book only. With no news or underlying value, prices are just supply and demand. Simulated news or a hidden fair value would make agent behaviour more interesting. | Milestone 6 |
+| 4 | C++ JSON library | nlohmann/json, used only in the daemon and log | Milestone 2 |
+| 5 | Self-trades | Allowed | After milestone 1b |
