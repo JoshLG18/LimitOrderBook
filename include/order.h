@@ -1,8 +1,9 @@
 #ifndef ORDER_H
 #define ORDER_H
 
-#include <chrono>  
-#include <cstdint> 
+#include <chrono>
+#include <cmath>
+#include <cstdint>
 
 // create types
 enum class OrderSide {BUY, SELL};
@@ -18,7 +19,7 @@ static constexpr int64_t TICK_DIVISOR = 100; // constant which is the number to 
 
 // function to convert between double and fixed-point -> human input into machine rep
 inline int64_t toTicks(double price){
-    return static_cast<int64_t>(price * TICK_DIVISOR + 0.5); // 0.5 makes sure the rounding is correct
+    return static_cast<int64_t>(std::llround(price * TICK_DIVISOR)); // round half away from zero (also correct for negatives)
 }
 
 // inline used to reduce overhead of the function call

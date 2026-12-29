@@ -4,6 +4,7 @@
 #include "trade.h"
 #include "order.h"
 #include <iostream>
+#include <optional>
 
 class Analytics {
 public:
@@ -26,22 +27,24 @@ public:
         else sellOrders++;
     }
 
-    double getSpread(double bestBid, double bestAsk) const {
-        if (bestBid == 0.0 || bestAsk == 0.0) return 0.0;
-        return bestAsk - bestBid;
+    // spread is only defined when both sides of the book are populated
+    std::optional<double> getSpread(std::optional<double> bestBid, std::optional<double> bestAsk) const {
+        if (!bestBid || !bestAsk) return std::nullopt;
+        return *bestAsk - *bestBid;
     }
 
     double getVWAP() const {
         if (totalVolume == 0) return 0.0;
-        return fromTicks(totalValueTicks / totalVolume);
+        // divide in floating point so sub-tick VWAPs are not truncated
+        return static_cast<double>(totalValueTicks) / static_cast<double>(totalVolume) / TICK_DIVISOR;
     }
 
     double getAvgLatencyUs() const {
         if (totalTrades == 0) return 0.0;
-        return (totalLatencyNs / totalTrades) / 1000.0; // convert to microseconds
+        return static_cast<double>(totalLatencyNs) / static_cast<double>(totalTrades) / 1000.0; // ns -> us
     }
 
-    void displaySummary(double bestBid, double bestAsk) const {
+    void displaySummary(std::optional<double> bestBid, std::optional<double> bestAsk) const {
         std::cout << "\nSummary: " << std::endl;
         std::cout << "-------------------------" << std::endl;
         std::cout << "Total Trades:     " << totalTrades << std::endl;
@@ -50,7 +53,9 @@ public:
         std::cout << "Sell Orders:      " << sellOrders << std::endl;
         std::cout << "VWAP:             " << getVWAP() << std::endl;
         std::cout << "Avg Latency:      " << getAvgLatencyUs() << " us" << std::endl;
-        std::cout << "Bid-Ask Spread:   " << getSpread(bestBid, bestAsk) << std::endl;
+        std::cout << "Bid-Ask Spread:   ";
+        if (auto spread = getSpread(bestBid, bestAsk)) std::cout << *spread << std::endl;
+        else std::cout << "n/a" << std::endl;
     }
 };
 
