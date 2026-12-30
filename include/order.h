@@ -1,5 +1,4 @@
-#ifndef ORDER_H
-#define ORDER_H
+#pragma once
 
 #include <chrono>
 #include <cmath>
@@ -51,5 +50,3 @@ public:
           timestamp(std::chrono::duration_cast<std::chrono::nanoseconds>(
               std::chrono::high_resolution_clock::now().time_since_epoch())) {}
 };
-
-#endif

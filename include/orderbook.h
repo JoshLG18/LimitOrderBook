@@ -1,5 +1,4 @@
-#ifndef ORDERBOOK_H
-#define ORDERBOOK_H
+#pragma once
 
 #include <algorithm>
 #include <chrono>
@@ -268,5 +267,3 @@ public:
         }
     }
 };
-
-#endif

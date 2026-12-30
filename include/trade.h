@@ -1,5 +1,4 @@
-#ifndef TRADE_H
-#define TRADE_H
+#pragma once
 
 #include <chrono>
 #include <cstdint>
@@ -13,5 +12,3 @@ struct Trade {
     int64_t latencyNs;
     std::chrono::nanoseconds timestamp; // when the trade is made
 };
-
-#endif

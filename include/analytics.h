@@ -1,5 +1,4 @@
-#ifndef ANALYTICS_H
-#define ANALYTICS_H
+#pragma once
 
 #include "trade.h"
 #include "order.h"
@@ -58,5 +57,3 @@ public:
         else std::cout << "n/a" << std::endl;
     }
 };
-
-#endif
