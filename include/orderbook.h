@@ -138,6 +138,14 @@ public:
     }
 
     const std::vector<Trade>& getTrades() const { return trades; }
+
+    // Hand over the trades made since the last call, oldest first, and forget them here.
+    // `out` is cleared first. Swapping (rather than copying) reuses the vectors' memory.
+    // Analytics have already counted these trades, so draining does not change them.
+    void drainTrades(std::vector<Trade>& out) {
+        out.clear();
+        out.swap(trades);
+    }
     bool hasOrder(int orderId) const { return orderIndex.count(orderId) > 0; }
     size_t restingOrderCount() const { return orderIndex.size(); }
 
