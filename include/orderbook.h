@@ -14,6 +14,7 @@
 #include "order.h"
 #include "trade.h"
 #include "analytics.h"
+#include "types.h"
 
 // Why an order was accepted or rejected by addOrder
 enum class AddStatus {
@@ -138,6 +139,27 @@ public:
     }
 
     const std::vector<Trade>& getTrades() const { return trades; }
+
+    // One price level as seen from outside: the total remaining quantity of all orders resting there.
+    struct DepthLevel { Ticks price; Quantity quantity; int orderCount; };
+    struct Depth      { std::vector<DepthLevel> bids, asks; };   // best price first on both sides
+
+    // The best `levels` prices on each side, as data (showOrderBook only prints).
+    // Costs O(levels + orders in those levels). Does not change the book.
+    Depth depth(size_t levels) const {
+        auto collect = [levels](const auto& book, std::vector<DepthLevel>& out) {
+            for (const auto& [price, level] : book) {
+                if (out.size() == levels) break;
+                Quantity total = 0;
+                for (const Order& o : level) total += o.quantity;
+                out.push_back(DepthLevel{price, total, static_cast<int>(level.size())});
+            }
+        };
+        Depth d;
+        collect(bids, d.bids);   // bids are stored highest first, asks lowest first,
+        collect(asks, d.asks);   // so "best first" is just the map's own order
+        return d;
+    }
 
     // Hand over the trades made since the last call, oldest first, and forget them here.
     // `out` is cleared first. Swapping (rather than copying) reuses the vectors' memory.
