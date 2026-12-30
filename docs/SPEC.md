@@ -14,7 +14,7 @@ Status: **draft for review**. Section 14 lists the decisions still open.
 8. [Data structures and complexity](#8-data-structures-and-complexity)
 9. [Invariants](#9-invariants)
 10. [Daemon](#10-daemon)
-11. [MCP adapter](#11-mcp-adapter)
+11. [MCP service (later)](#11-mcp-service-later)
 12. [Testing](#12-testing)
 13. [Milestones and AI-assisted workflow](#13-milestones-and-ai-assisted-workflow)
 14. [Open decisions](#14-open-decisions)
@@ -31,15 +31,15 @@ Each technical section starts with a short explanation in plain terms.
 
 ## 1. Goal
 
-Turn the existing `OrderBook` into a small simulated exchange where AI agents, scripted bots and people trade against each other. AI agents connect through MCP (Model Context Protocol).
+Turn the existing `OrderBook` into a small simulated exchange where scripted bots and people trade against each other through a simple HTTP API. AI agents, connecting through MCP (Model Context Protocol), are planned for a later version (section 11). Nothing in the design stops them, because an agent would use the same HTTP API as everyone else.
 
 It is finished when:
 
-1. Two AI agents with separate accounts can trade with each other and with bots on one running exchange.
+1. Two people, or two scripts, with separate accounts can trade with each other and with bots on one running exchange.
 2. No sequence of requests can create or destroy cash or shares, or make a balance negative.
 3. Replaying a recorded session reproduces exactly the same events.
 
-**Not in scope:** real money or market data, short selling, margin, fees, order types beyond limit and market, changing a resting order (cancel and resubmit instead), multiple machines, Windows support for the daemon.
+**Not in scope:** real money or market data, short selling, margin, fees, order types beyond limit and market, changing a resting order (cancel and resubmit instead), running more than one exchange instance (the market lives in one process), a hosted public instance (anyone who wants one runs their own, see 10.5), AI agents and MCP (later, section 11), Windows support for the daemon.
 
 ### Terms
 
@@ -62,9 +62,9 @@ It is finished when:
 | Term | Meaning |
 |---|---|
 | Daemon | A program that keeps running in the background, waiting for requests |
-| MCP | Model Context Protocol, a standard way to give an AI agent tools it can call |
-| stdio | A program's standard input and output, used here to pass messages between an AI client and its adapter |
-| Token | A secret string that proves which account a client is |
+| MCP | Model Context Protocol, a standard way to give an AI agent tools it can call. Not in the first version. |
+| HTTP | The protocol of the web: a client sends a request to a URL and gets one reply |
+| API key | A secret string that proves which account a client is. Sent as a bearer token. |
 | Command | A request that can change something (submit, cancel, deposit) |
 | Query | A request that only reads something |
 | Event | A record of something that happened (accepted, filled, cancelled) |
@@ -77,11 +77,11 @@ It is finished when:
 
 ### 2.1 The short version
 
-One program, the **daemon**, runs the market. Traders connect to it and send orders. A trader can be an AI agent, a simple bot or a person, and all of them follow the same rules.
+One program, the **daemon**, runs the market. Traders connect to it and send orders. A trader can be a person or a simple bot (and later an AI agent), and all of them follow the same rules.
 
 For every order, the daemon answers four questions:
 
-1. **Who is this?** The connection's login decides which account the order belongs to.
+1. **Who is this?** The API key sent with the request decides which account the order belongs to.
 2. **Can they afford it?** If so, the cash or shares are set aside.
 3. **Does it match anyone?** The order book looks for traders on the other side.
 4. **Who gets what?** Cash and shares change hands, and both traders are told.
@@ -89,24 +89,23 @@ For every order, the daemon answers four questions:
 ### 2.2 The parts
 
 ```
-AI agent A ──stdio── MCP adapter A ──┐
-AI agent B ──stdio── MCP adapter B ──┤ TCP, localhost only
-person ───── terminal client ────────┤ one JSON message per line
-                                     ▼
+person (curl, REST app) ──┐
+script ───────────────────┤ HTTP + JSON, API key on every request
+                          ▼
           ┌──────────────── exchange daemon (C++) ────────────────┐
-          │ TcpServer ──> BlockingQueue ──> Engine ──> Exchange   │
-          │ one thread    commands and      one thread   │        │
-          │ per client    queries             │          ▼        │
-          │                    ▲              │       OrderBook   │
-          │                BotRunner          ▼       per symbol  │
-          │                             CommandLog, EventStore    │
+          │ HttpServer ──> BlockingQueue ──> Engine ──> Exchange  │
+          │ worker pool    commands and      one thread   │       │
+          │                queries                ▲       ▼       │
+          │                   BotRunner ──────────┘   OrderBook   │
+          │                                  │        per symbol  │
+          │                                  ▼                    │
+          │                        CommandLog, EventStore         │
           └───────────────────────────────────────────────────────┘
 ```
 
 | Part | Think of it as | What it does |
 |---|---|---|
-| MCP adapter | A translator | Turns an AI agent's tool calls into messages the daemon understands |
-| `TcpServer`, `Session` | The front desk | Accepts connections, checks who is calling, limits how fast they can send |
+| `HttpServer` | The front desk | Receives HTTP requests, checks who is calling, limits how fast each account can send |
 | `BlockingQueue` | A single line of customers | Puts everyone's requests in one order |
 | `Engine` | The one clerk serving that line | Takes the next request, finishes it, then takes another |
 | `Exchange` | The rulebook and the accounts | Checks orders, sets money aside, settles trades |
@@ -115,15 +114,15 @@ person ───── terminal client ────────┤ one JSON mess
 | `EventStore` | A mailbox for each trader | Keeps recent news about their orders until they collect it |
 | `BotRunner` | Automatic traders | Keeps the market active |
 
-The daemon is written in C++ and the MCP adapter in Python.
+The daemon is written in C++ and runs on one laptop. Anyone else who wants a market runs their own copy (section 10.5). People use `curl` or any REST app, and scripts can use any language. An MCP service for AI agents is planned for later (section 11).
 
 ### 2.3 Following one order
 
-Bob is already offering to sell 4 ACME shares at 100.50. Alice is an AI agent with 2,000.00 in cash.
+Bob is already offering to sell 4 ACME shares at 100.50. Alice is a trader with 2,000.00 in cash.
 
-1. **Alice decides.** She calls the tool `place_order`: buy 10 ACME, limit price "101.00".
-2. **The adapter translates.** It converts "101.00" to 10100 ticks and sends the daemon one line of JSON.
-3. **The session checks.** This connection logged in as Alice and is not sending too fast, so the request joins the queue.
+1. **Alice decides.** She wants to buy 10 ACME at no more than 101.00.
+2. **Her client sends it.** Prices are whole ticks, so 101.00 is 10100. She sends `POST /orders` with her API key.
+3. **The HTTP server checks.** The API key belongs to Alice and she is not sending too fast, so the request joins the queue.
 4. **The engine takes it.** When the request reaches the front, the engine writes it to the log and passes it to the exchange.
 5. **The exchange checks and reserves.** Ten shares at 101.00 could cost up to 1,010.00. Alice has enough, so that amount is set aside.
 6. **The book matches.** Bob's price of 100.50 is within Alice's limit, so 4 shares trade at Bob's price. Nobody else is selling, so Alice's other 6 wait in the book.
@@ -132,19 +131,19 @@ Bob is already offering to sell 4 ACME shares at 100.50. Alice is an AI agent wi
 
 Section 7 describes the same steps precisely, with every balance.
 
-### 2.4 How an AI agent takes part
+### 2.4 How a client takes part
 
-An AI agent does not watch the market continuously. It works in turns, and a typical turn is:
+A client does not have to watch the market continuously. A person at a prompt, a slow script or, later, an AI agent all work in turns, and a typical turn is:
 
-1. `get_my_events`: what happened to my orders since last time?
-2. `get_order_book` and `get_account`: what are the prices, and what do I have?
+1. `GET /events`: what happened to my orders since last time?
+2. `GET /markets/{symbol}/depth` and `GET /account`: what are the prices, and what do I have?
 3. Decide what to do.
-4. `place_order` or `cancel_order`, or do nothing.
+4. `POST /orders` or `DELETE /orders/{id}`, or do nothing.
 
 Two things follow from this:
 
-- **Bots are kept slow,** about one action per second. Otherwise every price an agent read would be out of date before it could act.
-- **Retrying is safe.** If a reply gets lost, the agent cannot tell whether its order went through. Each order carries an ID chosen by the agent, so sending it again returns the original answer and does not buy twice.
+- **Bots are kept slow,** about one action per second. Otherwise every price a person (or later an agent) read would be out of date before they could act.
+- **Retrying is safe.** If a reply gets lost, the client cannot tell whether its order went through. Each order carries an ID chosen by the client, so sending it again returns the original answer and does not buy twice.
 
 ### 2.5 What happens after a crash
 
@@ -161,9 +160,9 @@ This is also useful for debugging: any strange behaviour can be reproduced exact
 
 ### 2.7 Why it is built this way
 
-**Why the adapter is a separate process.** With MCP's stdio transport, each AI client launches its own server process. An exchange inside that process would give every agent a private market. The daemon holds the one shared market, and each agent gets its own small adapter.
+**Why HTTP.** Every language and tool can speak it. One request gets one reply, which fits a client that works in turns. Retries are safe because of client order IDs. It works the same on a laptop and on a hosted server. The cost is a few headers per request, which is nothing next to a person or an agent that takes seconds to decide.
 
-**Why the adapter is Python.** MCP has official SDKs for Python and several other languages, but not C++. Hand-writing the protocol in C++ would mean tracking spec changes for no benefit to the exchange.
+**Why MCP is left for later.** It adds a second program, written in Python because MCP has no official C++ SDK, and another set of things to build and test. It is not needed to trade, and it would add nothing the HTTP API cannot already do. Because an MCP service would only call that public API, adding it later changes nothing in the daemon.
 
 **Why one engine thread.** All commands and queries pass through one queue to one thread. `Exchange` and `OrderBook` therefore need no locks, and the outcome depends only on command order.
 
@@ -192,10 +191,9 @@ Engine                          runs on its own thread
 ├── CommandLog                  every command, written before it is applied
 └── EventStore                  recent private events per account
 
-TcpServer
-└── Session (one per client)
-    ├── LineReader
-    └── RateLimiter
+HttpServer
+├── token table                 token -> account
+└── RateLimiters                one RateLimiter per account
 
 BotRunner
 └── Strategy (MarketMaker, RandomTrader)
@@ -210,7 +208,7 @@ BotRunner
 | `Engine` | Running commands one at a time, in order | Contain trading rules |
 | `CommandLog` | Saving and reloading commands | Interpret them |
 | `EventStore` | Letting a trader catch up on their events | Show one trader's events to another |
-| `Session` | One client's connection, login and rate limit | Touch `Exchange` directly |
+| `HttpServer` | Routes, token checks, per-account rate limits, waiting for the engine's answer | Touch `Exchange` directly |
 | `Strategy` | Deciding what a bot does next | Have access other traders lack |
 
 ---
@@ -621,7 +619,7 @@ An account may trade with itself in v1. Balances stay correct, but the trade add
 | Client order IDs | `unordered_map` + `deque` | Fast lookup, with the oldest removed first |
 | Recent trades and events | `std::deque` | Add at the back and drop from the front in O(1) |
 | Commands and events | `std::variant` | Fixed set of types, stored by value |
-| Commands waiting | `BlockingQueue` (`deque` + mutex) | Simple and fast enough here. AI agents take seconds to act. |
+| Commands waiting | `BlockingQueue` (`deque` + mutex) | Simple and fast enough here. People take seconds to act. |
 
 `P` = price levels, `T` = trades caused, `L` = levels viewed, `K` = orders in those levels. Hash lookups are average case.
 
@@ -666,11 +664,12 @@ Files: `include/daemon/*.h`, `src/daemon/*.cpp`, `apps/exchanged.cpp`
 | Thread | Count | Does |
 |---|---|---|
 | Engine | 1 | Everything involving `Exchange`, `CommandLog` and `EventStore` |
-| Accept | 1 | Accepts connections |
-| Session | 1 per client, at most 64 | Reads a request, waits for the answer, sends it |
+| HTTP workers | 8 | Each takes one request, queues it, waits up to 5 seconds for the answer and replies |
 | Bots | 1 | Runs each strategy on a timer |
 
-Only the queue is shared between threads. One thread per client is simpler than asynchronous I/O and is enough for a few dozen traders.
+Only the queue and the rate limiters are shared between threads. A fixed pool of workers is simpler than asynchronous I/O and is enough for a few dozen traders. Requests beyond the pool wait in the HTTP library's own queue.
+
+If the engine does not answer within 5 seconds the worker replies `TIMEOUT`, but the command is still in the queue and will be applied. The client finds out by retrying with the same client order ID.
 
 ### 10.2 Classes
 
@@ -778,43 +777,40 @@ private:
     std::optional<Clock::time_point> last_;
 };
 
-// Splits incoming bytes into lines.
-class LineReader {
+// One limiter per account. Called from the HTTP worker threads, so it has its own lock.
+class RateLimiters {
 public:
-    enum class Status { LINE, CLOSED, TOO_LONG };
-    explicit LineReader(int socket) : socket_(socket) {}
-    Status next(std::string& line);   // lines over 64 KB are TOO_LONG
+    RateLimiters(double perSecond, double burst) : perSecond_(perSecond), burst_(burst) {}
+    bool allow(AccountId account, RateLimiter::Clock::time_point now);
 private:
-    int socket_;
-    std::string buffer_;
+    std::mutex mutex_;
+    double perSecond_, burst_;
+    std::unordered_map<AccountId, RateLimiter> limiters_;
 };
 
-// One connected client.
-class Session {
+// The HTTP front door. Every handler checks the token, turns the JSON body into a Request,
+// gives it to the Engine, waits for the Response and turns that back into JSON.
+// Built on a small HTTP library (decision 6); no other class knows which.
+class HttpServer {
 public:
-    Session(int socket, Engine& engine, const std::unordered_map<std::string, AccountId>& tokens);
-    void run();    // returns when the client disconnects
-private:
-    std::string handleLine(const std::string& line);
-    int socket_;
-    LineReader reader_;
-    Engine& engine_;
-    const std::unordered_map<std::string, AccountId>& tokens_;
-    std::optional<AccountId> account_;   // empty until logged in
-    RateLimiter limiter_{10, 20};
-};
-
-class TcpServer {
-public:
-    TcpServer(uint16_t port, Engine& engine, std::unordered_map<std::string, AccountId> tokens);
-    void run();    // accepts on 127.0.0.1 until stopped
+    struct Options {
+        std::string host = "127.0.0.1";    // only changed deliberately, see 10.5
+        uint16_t    port = 8080;
+        size_t      workers = 8;
+        size_t      maxBodyBytes = 64 * 1024;
+        std::chrono::milliseconds engineTimeout{5000};
+    };
+    HttpServer(Options options, Engine& engine, std::unordered_map<std::string, AccountId> tokens);
+    ~HttpServer();
+    void run();    // blocks until stop()
     void stop();
 private:
-    int listenSocket_ = -1;
+    struct Impl;                      // holds the HTTP library's objects
+    std::unique_ptr<Impl> impl_;
+    Options options_;
     Engine& engine_;
-    std::unordered_map<std::string, AccountId> tokens_;
-    std::mutex sessionsMutex_;
-    std::list<std::thread> sessions_;
+    std::unordered_map<std::string, AccountId> tokens_;   // read only after startup
+    RateLimiters limiters_{10, 20};
 };
 
 // What a bot sees: the same information any trader can request.
@@ -841,7 +837,8 @@ class RandomTrader : public Strategy { public: std::vector<Command> onTick(const
 
 ### 10.3 Startup, logging and recovery
 
-- **Config file** (JSON, never committed): port, symbols, accounts with starting balances and tokens, bots.
+- **Config file** (JSON, never committed): host, port, log path, symbols, accounts with starting balances and API keys, bots. The `PORT` environment variable overrides the port.
+- **API keys (first version).** The owner is the only administrator. To let someone trade, generate a long random key (for example `openssl rand -hex 32`), add an account for it to the config and give them the key. To revoke access, remove the key and restart. There is no sign-up, login page, OAuth or key rotation yet.
 - **First start:** the log is empty, so the daemon turns the config into admin commands and logs them like any others.
 - **Later starts:** the daemon replays the log to rebuild the market, and does not apply starting balances again.
 - **Each command** is written and flushed to the log, then applied, then answered. If the write fails, the daemon stops instead of continuing without a record.
@@ -851,44 +848,86 @@ class RandomTrader : public Strategy { public: std::vector<Command> onTick(const
 
 `apps/replay.cpp` applies a log to a new `Exchange` and compares the events with those saved from the original run.
 
-### 10.4 Protocol
+### 10.4 HTTP API
 
-One JSON object per line over TCP. Prices are in ticks. Each request has an `id`, which the reply repeats.
+JSON over HTTP. Prices are whole numbers of ticks, so 100 ticks is 1.00. Every request except `GET /health` carries `Authorization: Bearer <api-key>`.
 
-```json
-{"id":1,"op":"login","token":"..."}
-{"id":1,"ok":true,"account":3}
+| Request | Does | Query |
+|---|---|---|
+| `GET /health` | Answers `{"ok":true}`. No key needed. A quick way to check the daemon is up. | |
+| `GET /markets` | List symbols | `ListMarkets` |
+| `GET /markets/{symbol}/depth?levels=5` | Price levels | `GetDepth` |
+| `GET /markets/{symbol}/trades?limit=20` | Recent public trades | `GetTrades` |
+| `GET /account` | The caller's balances | `GetAccount` |
+| `GET /orders` | The caller's open orders | `GetOpenOrders` |
+| `POST /orders` | Submit an order | `SubmitOrder` command |
+| `DELETE /orders/{id}` | Cancel an order | `CancelOrder` command |
+| `GET /events?after=0&limit=50` | The caller's events | `GetEvents` |
 
-{"id":2,"op":"submit","client_order_id":"a-17","symbol":"ACME","side":"buy","type":"limit","price":10100,"quantity":10}
-{"id":2,"ok":true,"order":42,"status":"partial","filled":4,"remaining":6,"executions":[{"price":10050,"quantity":4}],"duplicate":false}
+```
+POST /orders
+Authorization: Bearer ...
+{"client_order_id":"a-17","symbol":"ACME","side":"buy","type":"limit","price":10100,"quantity":10}
 
-{"id":3,"op":"submit","client_order_id":"a-18","symbol":"ACME","side":"buy","type":"limit","price":10100,"quantity":900}
-{"id":3,"ok":false,"error":"INSUFFICIENT_CASH","required":9090000,"available":99200}
+200 {"order":42,"status":"partial","filled":4,"remaining":6,"executions":[{"price":10050,"quantity":4}],"duplicate":false}
 ```
 
-Operations: `login`, `submit`, `cancel`, `markets`, `depth`, `trades`, `account`, `open_orders`, `events`.
+```
+POST /orders
+{"client_order_id":"a-18","symbol":"ACME","side":"buy","type":"limit","price":10100,"quantity":900}
 
-As well as the `RejectReason` values, the daemon can return `BAD_REQUEST`, `NOT_LOGGED_IN`, `BAD_TOKEN`, `RATE_LIMITED` and `BUSY` (queue full). These are produced before a request reaches `Exchange`, so they are not logged and create no events.
+422 {"error":"INSUFFICIENT_CASH","required":9090000,"available":99200}
+```
 
-- The account always comes from the login token. A request cannot name another account.
-- Admin commands are not available over the network. They come only from the config file and the daemon's own console.
-- Malformed input gets an error reply. An over-long line also closes the connection.
+**Status codes.** The body's `error` field is what clients should act on.
+
+| Code | Meaning |
+|---|---|
+| 200 | Done. For a command, `duplicate` says whether it was a retry. |
+| 400 | `BAD_REQUEST`: malformed JSON, missing field or bad number |
+| 401 | `BAD_TOKEN`: missing or unknown token |
+| 413 | Body over 64 KB |
+| 422 | The exchange refused it, with one of the `RejectReason` values |
+| 429 | `RATE_LIMITED`, with a `Retry-After` header |
+| 503 | `BUSY`: the queue is full |
+| 504 | `TIMEOUT`: no answer in 5 seconds. A command may still be applied, so retry it with the same `client_order_id`. |
+
+400, 401, 413, 429, 503 and 504 are produced before a request reaches `Exchange` (or without waiting for it), so they are not logged and create no events.
+
+- The account always comes from the API key. A request cannot name another account.
+- Admin commands are not available over HTTP. They come only from the config file and the daemon's own console.
+- The daemon speaks plain HTTP, which is fine on a home network you trust. See 10.5 for what that means for API keys.
+
+### 10.5 Running it locally
+
+> **In plain terms:** this is a test project. It runs on your own computer and you send requests from the same machine. Anyone else who wants it runs their own copy, on their laptop or their own server.
+
+- **Start it** with `exchanged --config config.json`.
+- **Default:** the daemon binds to `127.0.0.1`, so only programs on the same machine can reach it. Requests come from `curl`, scripts or any HTTP client on that machine.
+- **Each copy is its own market,** with its own config, API keys and command log. There is nothing shared between copies and nothing to sign up for.
+- **Reaching it from another device** is possible by setting `host` to `0.0.0.0`, but this is not a goal. The daemon speaks plain HTTP, so API keys would cross the network unencrypted. Only do it on a network you trust, and never forward the port to the internet.
+- **Running it on a server** needs a long-running process (not short-lived serverless functions), a disk that survives restarts for the log, exactly one instance (the log has a single writer), and HTTPS in front. Nothing in the project depends on that, and none of it is built.
+- **Data.** The command log is a file on disk. If the process stops, restarting it replays the log, so nothing is lost.
 
 ---
 
-## 11. MCP adapter
+## 11. MCP service (later)
 
-> **In plain terms:** the AI agent's trading screen and keyboard. It has eight tools: six to look and two to act.
+> **Not part of the first version.** The first version is bots and people using the HTTP API in section 10.4. This section keeps the design for when AI agents are added, so nothing has to be rethought. Milestones 0-5 do not depend on it.
+>
+> **In plain terms:** the AI agent's trading screen and keyboard. It has eight tools: six to look and two to act. It is a small separate program that turns each tool call into a request to the daemon's HTTP API.
 
 Files: `mcp/server.py`, `mcp/client.py`, `mcp/money.py`
 
 | Module | Contents |
 |---|---|
 | `money.py` | `parse_price("101.50") -> 10150` and `format_price(10150) -> "101.50"`, using `Decimal` |
-| `client.py` | `ExchangeClient`: `connect()`, `request(op, **fields)`, `close()` |
+| `client.py` | `ExchangeClient`: one method per API call, built on `httpx`, taking the token as an argument |
 | `server.py` | One function per tool, plus error messages |
 
-If a request times out, `ExchangeClient` closes the connection and reconnects, so a late reply cannot be mistaken for the answer to the next request.
+**Transport.** The service runs over MCP's Streamable HTTP transport, so one shared instance serves many agents. Each agent connects with its own bearer token. The service forwards that token to the daemon, keeps no tokens of its own and holds no per-agent state, so the daemon decides which account a call belongs to. The same tools can also run over stdio for local use, with the token read from an environment variable. How each MCP client supplies a token to a remote server varies, and is checked at milestone 4 (decision 8).
+
+**Timeouts.** Reads may be retried once automatically. A timed-out command is not retried by the service. It returns an error telling the agent to check `get_my_events` or resubmit with the same `client_order_id`.
 
 ### Tools
 
@@ -909,12 +948,12 @@ If a request times out, `ExchangeClient` closes the connection and reconnects, s
 - **Errors say what to do next.** For example: `INSUFFICIENT_CASH: this order needs 90900.00 but only 992.00 is available. Reduce the quantity or price, or cancel an open order.`
 - **Results are small,** so a call cannot flood an agent's context.
 - **Agents poll.** An agent acts only when it is running, so `get_my_events` lets it catch up since its last turn.
-- **Logs go to stderr.** In stdio mode, stdout must contain nothing but MCP messages.
+- **Logs go to stderr,** and never contain tokens. In stdio mode, stdout must contain nothing but MCP messages.
 
 ### Safety and fairness
 
-- The daemon enforces every limit. The adapter and the agent's prompt are not trusted to.
-- The adapter reads its token from an environment variable and never includes it in a result.
+- The daemon enforces every limit. The MCP service and the agent's prompt are not trusted to.
+- The token is passed only to the daemon and never appears in a tool result or a log. Each call uses the token of the connection it came from, so one agent can never act as another.
 - No text written by one trader is shown to another, so one agent cannot inject instructions into another through the market. Client order IDs are returned only to their owner.
 - Bots act once per second by default. An AI agent takes seconds to decide, and faster bots would make every price it reads out of date.
 
@@ -932,8 +971,8 @@ If a request times out, `ExchangeClient` closes the connection and reconnects, s
 | `Exchange` random | 100,000 random commands per seed, checking invariants 1-5 after each |
 | Second implementation | Random orders give the same trades from `OrderBook` and from a deliberately simple version that scans a plain list |
 | Replay | Same log, same events. Also with the last line cut short. |
-| Daemon | Malformed JSON, huge lines, disconnecting mid-request, many clients at once |
-| Adapter | Price conversion, error messages, timeouts, each tool against a real daemon |
+| Daemon | Malformed JSON, oversized bodies, missing or wrong tokens, rate limiting, timeouts, disconnecting mid-request, many clients at once |
+| MCP service (later) | Price conversion, error messages, timeouts, each tool against a real daemon over HTTP, and two agents with different tokens on one service never seeing each other's data |
 
 Cases that are easy to miss:
 
@@ -946,7 +985,7 @@ Cases that are easy to miss:
 - A retry after the original order has filled
 - A sell of shares already reserved by another sell
 
-Builds use address and undefined-behaviour sanitizers in CI, and the thread sanitizer for the daemon.
+Checks run locally with `scripts/check.sh`, which builds and tests with and without the address and undefined-behaviour sanitizers, and with the thread sanitizer for the daemon. There is no hosted CI.
 
 ---
 
@@ -959,8 +998,9 @@ include/   order.h  trade.h  orderbook.h  analytics.h          existing
            types.h  account.h  commands.h  events.h  exchange.h
            daemon/
 src/       main.cpp (existing CLI)  exchange.cpp  daemon/
-apps/      exchanged.cpp  replay.cpp  terminal.cpp
-mcp/       server.py  client.py  money.py
+apps/      exchanged.cpp  replay.cpp
+scripts/   check.sh
+mcp/       later: server.py  client.py  money.py
 tests/     tests.cpp (existing)  exchange_tests.cpp  daemon_tests.cpp
 docs/      SPEC.md
 ```
@@ -971,16 +1011,15 @@ Each milestone is one review and leaves the project working.
 
 | # | Deliverable | Done when |
 |---|---|---|
-| 0 | CI and `AGENTS.md` | Every push builds and runs the tests, with and without sanitizers |
+| 0 | `scripts/check.sh` and `AGENTS.md` | One local command builds and runs the tests with and without sanitizers, and is run before every commit |
 | 1a | `types.h` and the `OrderBook` additions | New tests pass; the benchmark is no slower than normal variation |
 | 1b | `Balance`, `Account`, `Exchange` | Every example in section 7 passes; invariants 1-5 hold in the random tests |
 | 2 | `CommandLog` and `replay` | A recorded session replays to identical events |
-| 3 | `Engine`, `TcpServer`, `terminal` | Two terminals trade with each other; malformed input is survived; thread sanitizer is clean |
-| 4 | MCP adapter | An agent can read the market, trade and see its fills using only the tools |
-| 5 | Bots | A market runs unattended for an hour with all invariants intact |
-| 6 | Agent demo | Two AI agents trade in one market, and a report shows each one's profit and loss |
+| 3 | `Engine`, `HttpServer` | Two clients using `curl` trade with each other; malformed requests are survived; thread sanitizer is clean |
+| 4 | Bots | A market runs unattended for an hour with all invariants intact |
+| 5 | Playable demo | Two people using `curl` (or a small script) trade in a market with bots, and a report shows each account's profit and loss |
 
-Later: live display, self-trade prevention, turn-based mode for repeatable agent comparisons, flat tick-indexed book.
+Later: MCP service and an AI agent demo (section 11), live display, self-trade prevention, turn-based mode for repeatable agent comparisons, flat tick-indexed book.
 
 ### Workflow
 
@@ -1013,8 +1052,11 @@ Rules for coding agents, to go in `AGENTS.md`:
 
 | # | Question | Default in this spec | Decide by |
 |---|---|---|---|
-| 1 | MCP adapter language | Python with the official SDK | Milestone 4 |
+| 1 | MCP service language | Python with the official SDK | When MCP is added |
 | 2 | Continuous or turn-based market | Continuous with slow bots; turn-based later | Milestone 5 |
-| 3 | What agents trade on | Order book only. With no news or underlying value, prices are just supply and demand. Simulated news or a hidden fair value would make agent behaviour more interesting. | Milestone 6 |
+| 3 | What traders trade on | Order book only. With no news or underlying value, prices are just supply and demand. Simulated news or a hidden fair value would make trader behaviour more interesting. | Milestone 5 |
 | 4 | C++ JSON library | nlohmann/json, used only in the daemon and log | Milestone 2 |
 | 5 | Self-trades | Allowed | After milestone 1b |
+| 6 | C++ HTTP library | `cpp-httplib`: one header, built-in thread pool. Heavier options (Boost.Beast, Drogon) only if it proves too slow. | Before milestone 3 |
+| 7 | Where it is hosted | Decided: it runs locally and anyone else runs their own copy (10.5). No hosted instance. | Closed |
+| 8 | How agents authenticate to the MCP service | The same API key, as a bearer token in a header. OAuth and self-service keys only if the project is opened to other people. | When MCP is added |
