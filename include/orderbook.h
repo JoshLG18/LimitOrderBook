@@ -161,6 +161,25 @@ public:
         return d;
     }
 
+    // What a market buy of `wanted` shares would get right now: how many shares are for sale
+    // (up to `wanted`) and what they would cost in total, each at its own level's price.
+    // A market order has no limit price, so the exchange needs this to reserve enough cash first.
+    // Walks the asks best price first without changing them. Assumes the limits in types.h, which
+    // keep price * quantity far below the int64_t maximum.
+    struct BuyQuote { Quantity available; Ticks cost; };
+    BuyQuote costToBuy(Quantity wanted) const {
+        BuyQuote quote{0, 0};
+        for (const auto& [price, level] : asks) {
+            for (const Order& resting : level) {
+                if (quote.available >= wanted) return quote;
+                const Quantity take = std::min(wanted - quote.available, resting.quantity);
+                quote.available += take;
+                quote.cost += take * price;
+            }
+        }
+        return quote;
+    }
+
     // Hand over the trades made since the last call, oldest first, and forget them here.
     // `out` is cleared first. Swapping (rather than copying) reuses the vectors' memory.
     // Analytics have already counted these trades, so draining does not change them.

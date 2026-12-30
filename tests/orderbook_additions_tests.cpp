@@ -187,3 +187,91 @@ TEST_CASE("depth does not change the book") {
     CHECK(book.restingOrderCount() == before);
     CHECK(book.getTrades().empty());
 }
+
+// ---------------------------------------------------------------------------
+// costToBuy
+// ---------------------------------------------------------------------------
+
+namespace {
+// asks: 101.00 x5 (id 1), 101.00 x5 (id 2), 102.00 x10 (id 3), 105.00 x3 (id 4)
+void fillAsks(OrderBook& book) {
+    book.addOrder(limit(1, SELL, 101.0, 5));
+    book.addOrder(limit(2, SELL, 101.0, 5));
+    book.addOrder(limit(3, SELL, 102.0, 10));
+    book.addOrder(limit(4, SELL, 105.0, 3));
+}
+}  // namespace
+
+TEST_CASE("costToBuy within the first level") {
+    OrderBook book;
+    fillAsks(book);
+    auto q = book.costToBuy(7);
+    CHECK(q.available == 7);
+    CHECK(q.cost == 7 * toTicks(101.0));
+}
+
+TEST_CASE("costToBuy across several levels pays each level's own price") {
+    OrderBook book;
+    fillAsks(book);
+    auto q = book.costToBuy(12);   // 10 @ 101.00 and 2 @ 102.00
+    CHECK(q.available == 12);
+    CHECK(q.cost == 10 * toTicks(101.0) + 2 * toTicks(102.0));
+}
+
+TEST_CASE("costToBuy for more than is on offer reports what is available") {
+    OrderBook book;
+    fillAsks(book);
+    auto q = book.costToBuy(1000);   // only 23 shares are for sale
+    CHECK(q.available == 23);
+    CHECK(q.cost == 10 * toTicks(101.0) + 10 * toTicks(102.0) + 3 * toTicks(105.0));
+}
+
+TEST_CASE("costToBuy with nothing to buy") {
+    OrderBook empty;
+    CHECK(empty.costToBuy(5).available == 0);
+    CHECK(empty.costToBuy(5).cost == 0);
+
+    OrderBook book;
+    fillAsks(book);
+    CHECK(book.costToBuy(0).available == 0);
+    CHECK(book.costToBuy(0).cost == 0);
+    CHECK(book.costToBuy(-3).available == 0);
+    CHECK(book.costToBuy(-3).cost == 0);
+}
+
+TEST_CASE("costToBuy ignores the bids") {
+    OrderBook book;
+    book.addOrder(limit(1, BUY, 99.0, 50));
+    CHECK(book.costToBuy(5).available == 0);
+}
+
+TEST_CASE("costToBuy does not change the book") {
+    OrderBook book;
+    fillAsks(book);
+    const auto before = book.restingOrderCount();
+    book.costToBuy(12);
+    CHECK(book.restingOrderCount() == before);
+    CHECK(book.getTrades().empty());
+    CHECK(book.depth(5).asks[0].quantity == 10);   // level 101.00 untouched
+}
+
+TEST_CASE("costToBuy equals what a real market buy then pays") {
+    for (Quantity wanted = 1; wanted <= 30; ++wanted) {
+        OrderBook quoted;
+        fillAsks(quoted);
+        const auto q = quoted.costToBuy(wanted);
+
+        OrderBook real;
+        fillAsks(real);
+        const auto result = real.addOrder(market(99, BUY, wanted));
+        std::vector<Trade> trades;
+        real.drainTrades(trades);
+
+        Ticks paid = 0;
+        for (const Trade& t : trades) paid += t.price * t.quantity;
+
+        INFO("wanted = " << wanted);
+        CHECK(q.available == result.filledQty);
+        CHECK(q.cost == paid);
+    }
+}
