@@ -1,3 +1,16 @@
+// ----- OrderBook: the matching engine --------------------------------------------
+// ---------------------------------------------------------------------------------
+// Used by:  src/main.cpp (the CLI), bench/benchmark.cpp, tests/tests.cpp and
+//           tests/orderbook_additions_tests.cpp. The Exchange (docs/SPEC.md section
+//           6) will own one per symbol.
+//
+// Function: Holds resting buy and sell orders by price level and matches incoming
+//           limit and market orders with price-time priority, trading at the
+//           resting order's price. Cancels by ID in O(1). Knows nothing about
+//           accounts or money. depth, costToBuy and drainTrades give the Exchange
+//           what it needs (docs/SPEC.md section 5).
+// ---------------------------------------------------------------------------------
+
 #pragma once
 
 #include <algorithm>
@@ -14,6 +27,9 @@
 #include "trade.h"
 #include "analytics.h"
 #include "types.h"
+
+// ---------------------------------------------------------------------------------
+// Results of adding an order
 
 // Why an order was accepted or rejected by addOrder
 enum class AddStatus {
@@ -33,9 +49,13 @@ struct AddResult {
     bool accepted() const { return status == AddStatus::ACCEPTED; }
 };
 
-// Create a class to represent the order book
+// ---------------------------------------------------------------------------------
+// The order book
+
 class OrderBook {
 private:
+    // -----------------------------------------------------------------------------
+    // Private: storage and matching
     // Each price level is a FIFO list: time priority within a level, and list iterators stay
     // valid when other elements are erased, which is what makes cancellation O(1).
     using Level = std::list<Order>;
@@ -119,6 +139,8 @@ private:
     }
 
 public:
+    // -----------------------------------------------------------------------------
+    // Public: construction and queries
     Analytics analytics;
 
     // orderIndex holds iterators into this book's own lists. A copy's iterators would point into
@@ -138,6 +160,94 @@ public:
     }
 
     const std::vector<Trade>& getTrades() const { return trades; }
+
+    bool hasOrder(int orderId) const { return orderIndex.count(orderId) > 0; }
+    size_t restingOrderCount() const { return orderIndex.size(); }
+
+    // -----------------------------------------------------------------------------
+    // Public: adding and cancelling orders
+    // Add an order to the book. Invalid orders are rejected and leave the book untouched.
+    // Limit orders match first and any remainder rests; a market order's unfilled remainder is cancelled.
+    AddResult addOrder(Order order) {
+        auto start = std::chrono::high_resolution_clock::now();
+
+        AddResult result;
+        if (order.quantity <= 0) result.status = AddStatus::INVALID_QUANTITY;
+        else if (order.type == OrderType::LIMIT && order.price <= 0) result.status = AddStatus::INVALID_PRICE;
+        else if (orderIndex.count(order.id)) result.status = AddStatus::DUPLICATE_ID;
+        if (!result.accepted()) return result;
+
+        analytics.recordOrder(order.side);
+
+        if (order.side == OrderSide::BUY) sweep(order, asks, start);
+        else sweep(order, bids, start);
+
+        if (order.quantity > 0) {
+            if (order.type == OrderType::LIMIT) {
+                order.status = order.filledQty > 0 ? OrderStatus::PARTIAL : OrderStatus::PENDING;
+                if (order.side == OrderSide::BUY) rest(order, bids);
+                else rest(order, asks);
+            } else {
+                order.status = OrderStatus::CANCELLED; // market orders never rest
+            }
+        } else {
+            order.status = OrderStatus::FILLED;
+        }
+
+        result.orderStatus = order.status;
+        result.filledQty = order.filledQty;
+        result.remainingQty = order.quantity;
+        return result;
+    }
+
+    // Cancel a resting order by ID in O(1). Returns false if there is no such resting order.
+    bool cancelOrder(int orderId) {
+        auto indexIt = orderIndex.find(orderId);
+        if (indexIt == orderIndex.end()) return false;
+
+        const Locator loc = indexIt->second;
+        auto cancelFrom = [&](auto& book) {
+            auto levelIt = book.find(loc.price);
+            loc.it->status = OrderStatus::CANCELLED;
+            levelIt->second.erase(loc.it);
+            if (levelIt->second.empty()) book.erase(levelIt);
+        };
+        if (loc.side == OrderSide::BUY) cancelFrom(bids);
+        else cancelFrom(asks);
+
+        orderIndex.erase(indexIt);
+        return true;
+    }
+
+    // -----------------------------------------------------------------------------
+    // Public: printing
+    // create a function to show the current state of the order book
+    void showOrderBook() const {
+        std::cout << "\nCurrent Order Book:" << std::endl;
+        std::cout << "-------------------------" << std::endl;
+
+        std::cout << "\nBids:" << std::endl;
+        printSide(bids);
+
+        std::cout << "\nAsks:" << std::endl;
+        printSide(asks);
+    }
+
+    // function to show all the trades made
+    void showTrades() const {
+        std::cout << "\nTrades made: " << std::endl;
+        std::cout << "-------------------------" << std::endl;
+        for (const Trade& t : trades) {
+            std::cout << "Buy ID: " << t.buyOrderID
+                << " Sell ID: " << t.sellOrderID
+                << " Price: " << fromTicks(t.price)
+                << " Quantity: " << t.quantity
+                << " Latency: " << t.latencyNs << std::endl;
+        }
+    }
+
+    // -----------------------------------------------------------------------------
+    // Public: additions for the exchange (docs/SPEC.md section 5)
 
     // One price level as seen from outside: the total remaining quantity of all orders resting there.
     struct DepthLevel { Ticks price; Quantity quantity; int orderCount; };
@@ -185,85 +295,5 @@ public:
     void drainTrades(std::vector<Trade>& out) {
         out.clear();
         out.swap(trades);
-    }
-    bool hasOrder(int orderId) const { return orderIndex.count(orderId) > 0; }
-    size_t restingOrderCount() const { return orderIndex.size(); }
-
-    // Add an order to the book. Invalid orders are rejected and leave the book untouched.
-    // Limit orders match first and any remainder rests; a market order's unfilled remainder is cancelled.
-    AddResult addOrder(Order order) {
-        auto start = std::chrono::high_resolution_clock::now();
-
-        AddResult result;
-        if (order.quantity <= 0) result.status = AddStatus::INVALID_QUANTITY;
-        else if (order.type == OrderType::LIMIT && order.price <= 0) result.status = AddStatus::INVALID_PRICE;
-        else if (orderIndex.count(order.id)) result.status = AddStatus::DUPLICATE_ID;
-        if (!result.accepted()) return result;
-
-        analytics.recordOrder(order.side);
-
-        if (order.side == OrderSide::BUY) sweep(order, asks, start);
-        else sweep(order, bids, start);
-
-        if (order.quantity > 0) {
-            if (order.type == OrderType::LIMIT) {
-                order.status = order.filledQty > 0 ? OrderStatus::PARTIAL : OrderStatus::PENDING;
-                if (order.side == OrderSide::BUY) rest(order, bids);
-                else rest(order, asks);
-            } else {
-                order.status = OrderStatus::CANCELLED; // market orders never rest
-            }
-        } else {
-            order.status = OrderStatus::FILLED;
-        }
-
-        result.orderStatus = order.status;
-        result.filledQty = order.filledQty;
-        result.remainingQty = order.quantity;
-        return result;
-    }
-
-    // create a function to show the current state of the order book
-    void showOrderBook() const {
-        std::cout << "\nCurrent Order Book:" << std::endl;
-        std::cout << "-------------------------" << std::endl;
-
-        std::cout << "\nBids:" << std::endl;
-        printSide(bids);
-
-        std::cout << "\nAsks:" << std::endl;
-        printSide(asks);
-    }
-
-    // Cancel a resting order by ID in O(1). Returns false if there is no such resting order.
-    bool cancelOrder(int orderId) {
-        auto indexIt = orderIndex.find(orderId);
-        if (indexIt == orderIndex.end()) return false;
-
-        const Locator loc = indexIt->second;
-        auto cancelFrom = [&](auto& book) {
-            auto levelIt = book.find(loc.price);
-            loc.it->status = OrderStatus::CANCELLED;
-            levelIt->second.erase(loc.it);
-            if (levelIt->second.empty()) book.erase(levelIt);
-        };
-        if (loc.side == OrderSide::BUY) cancelFrom(bids);
-        else cancelFrom(asks);
-
-        orderIndex.erase(indexIt);
-        return true;
-    }
-
-    // function to show all the trades made
-    void showTrades() const {
-        std::cout << "\nTrades made: " << std::endl;
-        std::cout << "-------------------------" << std::endl;
-        for (const Trade& t : trades) {
-            std::cout << "Buy ID: " << t.buyOrderID
-                << " Sell ID: " << t.sellOrderID
-                << " Price: " << fromTicks(t.price)
-                << " Quantity: " << t.quantity
-                << " Latency: " << t.latencyNs << std::endl;
-        }
     }
 };

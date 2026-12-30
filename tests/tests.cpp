@@ -1,5 +1,18 @@
+// ----- Tests for order book matching ---------------------------------------------
+// ---------------------------------------------------------------------------------
+// Used by:  ctest, through the `tests` target in CMakeLists.txt (run by
+//           scripts/check.sh).
+// Function: Checks the matching rules in include/orderbook.h: price-time priority,
+//           execution at the resting order's price, cancels, market orders, input
+//           validation, fixed-point prices and analytics. Tests for the members
+//           added for the exchange are in tests/orderbook_additions_tests.cpp.
+// ---------------------------------------------------------------------------------
+
 #include <catch2/catch_all.hpp>
 #include "orderbook.h"
+
+// ---------------------------------------------------------------------------------
+// Helpers
 
 // helpers to build orders cleanly
 Order makeLimit(int id, OrderSide side, double price, int64_t qty) {
@@ -13,7 +26,8 @@ Order makeMarket(int id, OrderSide side, int64_t qty) {
 constexpr auto BUY = OrderSide::BUY;
 constexpr auto SELL = OrderSide::SELL;
 
-// ── Basic matching ────────────────────────────────────────────────────────────
+// ---------------------------------------------------------------------------------
+// Basic matching
 
 TEST_CASE("Matching buy and sell at same price creates a trade") {
     OrderBook ob;
@@ -64,7 +78,8 @@ TEST_CASE("Incoming limit order partially filled rests with the remainder") {
     REQUIRE_FALSE(ob.getBestAsk());
 }
 
-// ── Execution price ───────────────────────────────────────────────────────────
+// ---------------------------------------------------------------------------------
+// Execution price
 
 TEST_CASE("Trades execute at the resting order's price") {
     SECTION("aggressive sell hits a resting bid") {
@@ -81,7 +96,8 @@ TEST_CASE("Trades execute at the resting order's price") {
     }
 }
 
-// ── Priority ──────────────────────────────────────────────────────────────────
+// ---------------------------------------------------------------------------------
+// Priority
 
 TEST_CASE("Time priority: earlier order at a price fills first") {
     OrderBook ob;
@@ -119,7 +135,8 @@ TEST_CASE("A large order sweeps multiple price levels") {
     REQUIRE(ob.getBestAsk() == 102.0);
 }
 
-// ── Cancel ────────────────────────────────────────────────────────────────────
+// ---------------------------------------------------------------------------------
+// Cancel
 
 TEST_CASE("Cancel removes order from book") {
     OrderBook ob;
@@ -156,7 +173,8 @@ TEST_CASE("Cancelling a filled order returns false") {
     REQUIRE_FALSE(ob.cancelOrder(1));
 }
 
-// ── Market orders ─────────────────────────────────────────────────────────────
+// ---------------------------------------------------------------------------------
+// Market orders
 
 TEST_CASE("Market buy fills against best ask") {
     OrderBook ob;
@@ -202,7 +220,8 @@ TEST_CASE("Market order remainder is cancelled, not rested") {
     REQUIRE_FALSE(ob.getBestBid());
 }
 
-// ── Validation ────────────────────────────────────────────────────────────────
+// ---------------------------------------------------------------------------------
+// Validation
 
 TEST_CASE("Invalid orders are rejected and leave the book untouched") {
     OrderBook ob;
@@ -227,7 +246,8 @@ TEST_CASE("Duplicate IDs are rejected while the original is resting") {
     REQUIRE_FALSE(ob.getBestBid()); // nothing orphaned
 }
 
-// ── Fixed-point prices and analytics ──────────────────────────────────────────
+// ---------------------------------------------------------------------------------
+// Fixed-point prices and analytics
 
 TEST_CASE("toTicks rounds to the nearest tick") {
     REQUIRE(toTicks(100.50) == 10050);

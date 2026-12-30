@@ -1,3 +1,11 @@
+// ----- Analytics: running trade statistics ---------------------------------------
+// ---------------------------------------------------------------------------------
+// Used by:  include/orderbook.h owns one (OrderBook::analytics) and updates it on
+//           every order and trade. src/main.cpp prints its summary.
+// Function: Counts trades, volume, orders per side and match latency, and works out
+//           VWAP, bid-ask spread and average latency from them.
+// ---------------------------------------------------------------------------------
+
 #pragma once
 
 #include "trade.h"
@@ -5,8 +13,13 @@
 #include <iostream>
 #include <optional>
 
+// ---------------------------------------------------------------------------------
+// Analytics
+
 class Analytics {
 public:
+    // -----------------------------------------------------------------------------
+    // Counters
     int64_t totalTrades = 0;
     int64_t totalVolume = 0;
     int64_t buyOrders = 0;
@@ -14,6 +27,8 @@ public:
     int64_t totalLatencyNs = 0;
     int64_t totalValueTicks = 0; // sum of price * quantity in ticks
 
+    // -----------------------------------------------------------------------------
+    // Recording
     void recordTrade(const Trade& trade) {
         totalTrades++;
         totalVolume += trade.quantity;
@@ -26,6 +41,8 @@ public:
         else sellOrders++;
     }
 
+    // -----------------------------------------------------------------------------
+    // Derived figures
     // spread is only defined when both sides of the book are populated
     std::optional<double> getSpread(std::optional<double> bestBid, std::optional<double> bestAsk) const {
         if (!bestBid || !bestAsk) return std::nullopt;
@@ -43,6 +60,8 @@ public:
         return static_cast<double>(totalLatencyNs) / static_cast<double>(totalTrades) / 1000.0; // ns -> us
     }
 
+    // -----------------------------------------------------------------------------
+    // Display
     void displaySummary(std::optional<double> bestBid, std::optional<double> bestAsk) const {
         std::cout << "\nSummary: " << std::endl;
         std::cout << "-------------------------" << std::endl;

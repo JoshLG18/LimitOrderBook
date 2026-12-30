@@ -1,4 +1,10 @@
-// Interactive CLI for the order book
+// ----- Interactive command-line front end for the order book ---------------------
+// ---------------------------------------------------------------------------------
+// Used by:  built as the `main` target in CMakeLists.txt and run by hand.
+// Function: Runs a menu loop to add and cancel orders and to show the book, the
+//           trades and the analytics. Checks the user's input, then hands
+//           everything to OrderBook; it contains no matching logic.
+// ---------------------------------------------------------------------------------
 
 #include <iostream>
 #include <limits>
@@ -7,6 +13,9 @@
 #include "orderbook.h"
 
 using namespace std;
+
+// ---------------------------------------------------------------------------------
+// Reading input
 
 // Prompt until the user enters a valid value. Returns nullopt on end of input (EOF),
 // so a closed stdin or bad input can never spin the menu loop forever.
@@ -31,6 +40,9 @@ optional<int> readChoice(const string& prompt) {
     }
     return nullopt;
 }
+
+// ---------------------------------------------------------------------------------
+// Adding orders
 
 static const char* describe(AddStatus status) {
     switch (status) {
@@ -69,6 +81,9 @@ static void addOrderFromInput(OrderBook& orderBook) {
              << (type == OrderType::LIMIT ? "resting " : "cancelled ") << result.remainingQty << endl;
     }
 }
+
+// ---------------------------------------------------------------------------------
+// Main menu
 
 int main() {
     OrderBook orderBook;

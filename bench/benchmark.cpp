@@ -1,11 +1,16 @@
-// Single-threaded benchmark for the limit order book.
-//
-// Workload (fixed seed, generated before any timing starts):
-//   70% limit orders, 10% market orders, 20% cancellations, 1,000,000 operations in total.
-// Each run uses a fresh OrderBook and does two passes over the same operations:
-//   pass A: throughput  (one clock read before/after the whole loop)
-//   pass B: latency     (one clock read before/after each operation)
-// Console output is suppressed while timing (the book's own cout calls hit a failed stream).
+// ----- Single-threaded throughput and latency benchmark --------------------------
+// ---------------------------------------------------------------------------------
+// Used by:  built as the `benchmark` target in CMakeLists.txt and run by hand
+//           (build/benchmark). AGENTS.md requires rerunning it after any OrderBook
+//           change.
+// Function: Generates a fixed-seed workload before any timing starts (70% limit
+//           orders, 10% market orders, 20% cancellations, 1,000,000 operations).
+//           Each run uses a fresh OrderBook and makes two passes over the same
+//           operations: pass A measures throughput (one clock read around the whole
+//           loop), pass B measures latency (a clock read around each operation).
+//           Console output is suppressed while timing, because the book's own cout
+//           calls hit a failed stream.
+// ---------------------------------------------------------------------------------
 
 #include "orderbook.h"
 
@@ -16,6 +21,9 @@
 #include <vector>
 
 namespace {
+
+// ---------------------------------------------------------------------------------
+// Settings and types
 
 constexpr std::size_t kNumOps = 1'000'000;
 constexpr int kRuns = 5;
@@ -28,6 +36,9 @@ struct Op {
     int cancelId;  // valid for Cancel
     Order order;   // valid for Limit/Market
 };
+
+// ---------------------------------------------------------------------------------
+// Generating the workload
 
 struct Mix { std::size_t limit = 0, market = 0, cancel = 0; };
 
@@ -66,6 +77,9 @@ std::vector<Op> generate(Mix& mix) {
     }
     return ops;
 }
+
+// ---------------------------------------------------------------------------------
+// Running the workload
 
 inline void apply(OrderBook& book, const Op& op) {
     switch (op.kind) {
@@ -121,6 +135,9 @@ RunResult runOnce(const std::vector<Op>& ops, std::vector<uint32_t>& lat) {
     return res;
 }
 
+// ---------------------------------------------------------------------------------
+// Timer overhead
+
 // Cost of one back-to-back clock read pair, to show how much of the latency figures is timer overhead.
 double timerOverheadNs() {
     using clock = std::chrono::steady_clock;
@@ -135,6 +152,9 @@ double timerOverheadNs() {
 }
 
 }  // namespace
+
+// ---------------------------------------------------------------------------------
+// Main
 
 int main() {
 #ifndef NDEBUG
