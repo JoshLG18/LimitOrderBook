@@ -5,7 +5,7 @@ Status: **draft for review**. Section 14 lists the decisions still open.
 **Contents**
 
 1. [Goal](#1-goal)
-2. [Architecture](#2-architecture)
+2. [How the system works](#2-how-the-system-works)
 3. [Class overview](#3-class-overview)
 4. [Shared types](#4-shared-types)
 5. [Order book](#5-order-book)
@@ -19,7 +19,13 @@ Status: **draft for review**. Section 14 lists the decisions still open.
 13. [Milestones and AI-assisted workflow](#13-milestones-and-ai-assisted-workflow)
 14. [Open decisions](#14-open-decisions)
 
-If you only have time for part of this, read sections 3, 6, 7 and 9. Everything else depends on them.
+**How to read this**
+
+- **To understand the system,** read sections 1 and 2. They contain no code.
+- **To review the design,** add sections 3, 6, 7 and 9. Everything else depends on them.
+- **To build a part of it,** use the section for that part as a reference.
+
+Each technical section starts with a short explanation in plain terms.
 
 ---
 
@@ -37,19 +43,50 @@ It is finished when:
 
 ### Terms
 
+**Trading**
+
 | Term | Meaning |
 |---|---|
-| Tick | Smallest price step. 100 ticks = 1.00. |
+| Bid / ask | An offer to buy / an offer to sell |
+| Limit order | "Buy or sell at this price or better." Waits in the book if it cannot trade yet. |
+| Market order | "Buy or sell now at the best prices on offer." Never waits. |
 | Resting order | An order waiting in the book |
-| Maker / taker | In a trade, the maker's order was resting and the taker's order just arrived |
+| Fill | A trade that completes some or all of an order |
+| Maker / taker | In a trade, the maker's order was already waiting and the taker's order just arrived |
+| Tick | Smallest price step. 100 ticks = 1.00. |
 | Reservation | Cash or shares set aside for an open order, so they cannot be spent twice |
-| Command | A request that can change state (submit, cancel, deposit) |
-| Query | A request that only reads state |
+| Settlement | Moving the cash and shares after a trade |
+
+**Software**
+
+| Term | Meaning |
+|---|---|
+| Daemon | A program that keeps running in the background, waiting for requests |
+| MCP | Model Context Protocol, a standard way to give an AI agent tools it can call |
+| stdio | A program's standard input and output, used here to pass messages between an AI client and its adapter |
+| Token | A secret string that proves which account a client is |
+| Command | A request that can change something (submit, cancel, deposit) |
+| Query | A request that only reads something |
 | Event | A record of something that happened (accepted, filled, cancelled) |
+| Replay | Running a saved list of commands again to rebuild the same state |
+| Invariant | A statement that must always be true, such as "no balance is negative" |
 
 ---
 
-## 2. Architecture
+## 2. How the system works
+
+### 2.1 The short version
+
+One program, the **daemon**, runs the market. Traders connect to it and send orders. A trader can be an AI agent, a simple bot or a person, and all of them follow the same rules.
+
+For every order, the daemon answers four questions:
+
+1. **Who is this?** The connection's login decides which account the order belongs to.
+2. **Can they afford it?** If so, the cash or shares are set aside.
+3. **Does it match anyone?** The order book looks for traders on the other side.
+4. **Who gets what?** Cash and shares change hands, and both traders are told.
+
+### 2.2 The parts
 
 ```
 AI agent A ──stdio── MCP adapter A ──┐
@@ -66,12 +103,63 @@ person ───── terminal client ────────┤ one JSON mess
           └───────────────────────────────────────────────────────┘
 ```
 
-| Component | Language | Job |
+| Part | Think of it as | What it does |
 |---|---|---|
-| `OrderBook` | C++ | Matching only. Knows nothing about accounts or networking. |
-| `Exchange` | C++ | Accounts, reservations, order ownership, events. No I/O, threads or clocks. |
-| Daemon | C++ | Sockets, login, rate limits, queue, log, bots. |
-| MCP adapter | Python | Turns MCP tool calls into daemon requests. No trading logic. |
+| MCP adapter | A translator | Turns an AI agent's tool calls into messages the daemon understands |
+| `TcpServer`, `Session` | The front desk | Accepts connections, checks who is calling, limits how fast they can send |
+| `BlockingQueue` | A single line of customers | Puts everyone's requests in one order |
+| `Engine` | The one clerk serving that line | Takes the next request, finishes it, then takes another |
+| `Exchange` | The rulebook and the accounts | Checks orders, sets money aside, settles trades |
+| `OrderBook` | The matchmaker | Pairs buyers with sellers. Knows nothing about money or names. |
+| `CommandLog` | The diary | Records every command, so the market can be rebuilt |
+| `EventStore` | A mailbox for each trader | Keeps recent news about their orders until they collect it |
+| `BotRunner` | Automatic traders | Keeps the market active |
+
+The daemon is written in C++ and the MCP adapter in Python.
+
+### 2.3 Following one order
+
+Bob is already offering to sell 4 ACME shares at 100.50. Alice is an AI agent with 2,000.00 in cash.
+
+1. **Alice decides.** She calls the tool `place_order`: buy 10 ACME, limit price "101.00".
+2. **The adapter translates.** It converts "101.00" to 10100 ticks and sends the daemon one line of JSON.
+3. **The session checks.** This connection logged in as Alice and is not sending too fast, so the request joins the queue.
+4. **The engine takes it.** When the request reaches the front, the engine writes it to the log and passes it to the exchange.
+5. **The exchange checks and reserves.** Ten shares at 101.00 could cost up to 1,010.00. Alice has enough, so that amount is set aside.
+6. **The book matches.** Bob's price of 100.50 is within Alice's limit, so 4 shares trade at Bob's price. Nobody else is selling, so Alice's other 6 wait in the book.
+7. **The exchange settles.** Alice gets 4 shares and Bob gets 402.00. Alice's order for 6 more keeps 606.00 set aside. She paid less than her limit, so the 2.00 she saved is available again.
+8. **Everyone is told what they may know.** Alice gets her reply: 4 bought, 6 waiting. Bob's mailbox gets "sold 4 at 100.50". The public sees "4 ACME traded at 100.50", with no names.
+
+Section 7 describes the same steps precisely, with every balance.
+
+### 2.4 How an AI agent takes part
+
+An AI agent does not watch the market continuously. It works in turns, and a typical turn is:
+
+1. `get_my_events`: what happened to my orders since last time?
+2. `get_order_book` and `get_account`: what are the prices, and what do I have?
+3. Decide what to do.
+4. `place_order` or `cancel_order`, or do nothing.
+
+Two things follow from this:
+
+- **Bots are kept slow,** about one action per second. Otherwise every price an agent read would be out of date before it could act.
+- **Retrying is safe.** If a reply gets lost, the agent cannot tell whether its order went through. Each order carries an ID chosen by the agent, so sending it again returns the original answer and does not buy twice.
+
+### 2.5 What happens after a crash
+
+Every command is saved to the log before it is carried out. When the daemon restarts, it runs the whole log again from the beginning. The same commands in the same order always give the same result, so every order and balance comes back as it was.
+
+This is also useful for debugging: any strange behaviour can be reproduced exactly from its log.
+
+### 2.6 What keeps it correct
+
+- **One at a time.** Only the engine's thread touches the market, so two orders can never interfere with each other.
+- **Reserve first.** Money is set aside before an order reaches the book, so every trade can be paid for.
+- **Whole numbers only.** Cash is counted in ticks, so there are no rounding errors.
+- **Constant checking.** Tests send huge numbers of random orders and check after each one that no cash or shares have appeared or vanished.
+
+### 2.7 Why it is built this way
 
 **Why the adapter is a separate process.** With MCP's stdio transport, each AI client launches its own server process. An exchange inside that process would give every agent a private market. The daemon holds the one shared market, and each agent gets its own small adapter.
 
@@ -82,6 +170,8 @@ person ───── terminal client ────────┤ one JSON mess
 ---
 
 ## 3. Class overview
+
+> **In plain terms:** this is the map of the code. `Exchange` is the centre. The classes inside it help it carry out commands. The other classes exist to bring it those commands.
 
 Indentation shows ownership.
 
@@ -127,6 +217,8 @@ BotRunner
 
 ## 4. Shared types
 
+> **In plain terms:** these are names for the basic values used everywhere. `Ticks price` says more than `int64_t price`. The limits stop anyone sending numbers large enough to break the arithmetic.
+
 File: `include/types.h`
 
 ```cpp
@@ -153,6 +245,8 @@ inline constexpr size_t   kMaxOpenOrders  = 200;          // per account
 ---
 
 ## 5. Order book
+
+> **In plain terms:** this is your existing code. It already matches orders correctly, so matching stays as it is. It needs three new abilities: showing its contents, pricing a market buy in advance, and handing over its trades.
 
 File: `include/orderbook.h` (existing). Matching does not change. These members are added:
 
@@ -190,9 +284,13 @@ Existing data structures, unchanged:
 
 ## 6. Exchange core
 
+> **In plain terms:** this is the heart of the project. A trader sends a **command**, the `Exchange` changes some **balances** and **orders**, and it reports what happened as a **result** (the direct reply) and **events** (news for everyone affected). The subsections below cover each of those in turn, ending with the `Exchange` class that ties them together.
+
 Files: `include/account.h`, `include/commands.h`, `include/events.h`, `include/exchange.h`, `src/exchange.cpp`
 
 ### 6.1 `Balance`
+
+> **In plain terms:** a wallet with two pockets. Money in the *available* pocket can be used. Money in the *reserved* pocket is promised to an open order.
 
 The amount of one asset, split into what can be used and what is set aside.
 
@@ -217,6 +315,8 @@ private:
 Money can only move through these four methods, so there are only four places to check for mistakes. `reserve` can fail in normal use and returns `false`. Releasing or spending more than is reserved is a bug in the exchange, so those throw `std::logic_error`.
 
 ### 6.2 `Command`
+
+> **In plain terms:** the full list of things anyone can ask the exchange to do. Each is a small struct holding the details of the request.
 
 ```cpp
 #include <variant>
@@ -247,6 +347,8 @@ using Command = std::variant<SubmitOrder, CancelOrder, AddSymbol, OpenAccount,
 **Why a `std::variant`.** The set of commands is fixed and small. A variant can be logged and replayed as a plain value, and with `std::visit` the compiler reports any command that is not handled. A class hierarchy would need heap allocation and virtual methods for no gain.
 
 ### 6.3 Results
+
+> **In plain terms:** the direct reply to whoever sent the command. It says either what happened or why it was refused.
 
 ```cpp
 #include <optional>
@@ -286,6 +388,8 @@ Rejections are normal outcomes, so they are return values. Exceptions are only f
 
 ### 6.4 `Event`
 
+> **In plain terms:** a numbered news feed. Some items are private to one trader and others are public.
+
 ```cpp
 enum class Liquidity    { MAKER, TAKER };
 enum class CancelReason { REQUESTED, MARKET_REMAINDER };
@@ -317,6 +421,8 @@ struct Event {
 Events contain no wall-clock time or latency, because those differ between runs and would break replay. The daemon adds a time separately.
 
 ### 6.5 `OpenOrder` and `Account`
+
+> **In plain terms:** an `Account` is everything the exchange knows about one trader. An `OpenOrder` is a label on each live order saying whose it is and how much is set aside for it.
 
 ```cpp
 #include <deque>
@@ -352,6 +458,8 @@ struct Account {
 `Order` and `OpenOrder` overlap on purpose. `Order` is what the book needs to match; `OpenOrder` is what the exchange needs to settle. Keeping them separate keeps ownership and money out of the book. Invariant 4 checks they agree.
 
 ### 6.6 `Exchange`
+
+> **In plain terms:** the class that uses all of the above. Its public methods are either commands, which change things, or queries, which only look. The private methods are the steps of processing an order, described in section 7.
 
 ```cpp
 #include <functional>
@@ -433,6 +541,8 @@ The event handler must not call back into `Exchange`, because it runs in the mid
 
 ## 7. How an order is processed
 
+> **In plain terms:** check, reserve, match, settle. Anything that could go wrong is checked before anything is changed, so an order is either refused with no effect or handled completely.
+
 ### 7.1 `submit`
 
 1. **Find the account.** If there is none: `UNKNOWN_ACCOUNT`.
@@ -500,6 +610,8 @@ An account may trade with itself in v1. Balances stay correct, but the trade add
 
 ## 8. Data structures and complexity
 
+> **In plain terms:** how the data is stored and how fast each operation is. In general, a hash map is used to *find* something quickly and a sorted map when *order* matters.
+
 | Data | Structure | Why this one |
 |---|---|---|
 | Markets | `std::map<Symbol, Market>` | Few symbols, listed in the same order every time. Entries never move, which `OrderBook` needs because it cannot be copied. |
@@ -530,6 +642,8 @@ Costs from per-account sets are left out, as those are capped at 200 entries.
 
 ## 9. Invariants
 
+> **In plain terms:** the rules that must be true after every single command. If one breaks, there is a bug, even if everything looks fine from outside.
+
 These define "correct". `findBrokenInvariant()` checks 1-5, and tests call it after every command in long random sequences.
 
 1. **Conservation.** The sum of all accounts' cash equals `totalCash_`, and the same holds for each symbol's shares.
@@ -542,6 +656,8 @@ These define "correct". `findBrokenInvariant()` checks 1-5, and tests call it af
 ---
 
 ## 10. Daemon
+
+> **In plain terms:** the program around the exchange. It deals with the messy outside world (networks, files, threads, time) so that `Exchange` does not have to.
 
 Files: `include/daemon/*.h`, `src/daemon/*.cpp`, `apps/exchanged.cpp`
 
@@ -762,6 +878,8 @@ As well as the `RejectReason` values, the daemon can return `BAD_REQUEST`, `NOT_
 
 ## 11. MCP adapter
 
+> **In plain terms:** the AI agent's trading screen and keyboard. It has eight tools: six to look and two to act.
+
 Files: `mcp/server.py`, `mcp/client.py`, `mcp/money.py`
 
 | Module | Contents |
@@ -803,6 +921,8 @@ If a request times out, `ExchangeClient` closes the connection and reconnects, s
 ---
 
 ## 12. Testing
+
+> **In plain terms:** small tests show that each part works, and large random tests look for situations nobody thought of.
 
 | Level | What is tested |
 |---|---|
