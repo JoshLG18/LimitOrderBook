@@ -1,3 +1,13 @@
+// ----- Tests for the shared types and limits -------------------------------------
+// ---------------------------------------------------------------------------------
+// Used by:  ctest, through the `tests` target in CMakeLists.txt (run by
+//           scripts/check.sh).
+// Function: Checks the properties docs/SPEC.md section 4 relies on: the aliases are
+//           the types the spec says, and no price, order value or balance can
+//           overflow int64_t. Most checks are static_asserts, so a bad limit fails
+//           the build rather than a test run.
+// ---------------------------------------------------------------------------------
+
 #include <catch2/catch_all.hpp>
 #include <limits>
 #include <type_traits>
@@ -5,8 +15,8 @@
 #include "order.h"
 #include "types.h"
 
-// These are the properties section 4 of docs/SPEC.md relies on. They are compile-time checks,
-// so a change to a limit that breaks the arithmetic fails the build, not a test run.
+// ---------------------------------------------------------------------------------
+// Compile-time checks
 
 namespace {
 constexpr int64_t kInt64Max = std::numeric_limits<int64_t>::max();
@@ -31,6 +41,9 @@ static_assert(kMaxPrice * kMaxQuantity <= kMaxTotalSupply);
 
 static_assert(kMaxOpenOrders > 0);
 }  // namespace
+
+// ---------------------------------------------------------------------------------
+// Runtime checks
 
 TEST_CASE("Limits have the values the spec states") {
     CHECK(kMaxPrice == 10'000'000);

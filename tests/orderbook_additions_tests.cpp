@@ -1,9 +1,19 @@
+// ----- Tests for the members added to OrderBook ----------------------------------
+// ---------------------------------------------------------------------------------
+// Used by:  ctest, through the `tests` target in CMakeLists.txt (run by
+//           scripts/check.sh).
+// Function: Covers what docs/SPEC.md section 5 adds to include/orderbook.h: copying
+//           disabled, drainTrades, depth and costToBuy. The existing matching tests
+//           stay in tests/tests.cpp.
+// ---------------------------------------------------------------------------------
+
 #include <catch2/catch_all.hpp>
 #include <type_traits>
 
 #include "orderbook.h"
 
-// Tests for the members added to OrderBook for the exchange (docs/SPEC.md section 5).
+// ---------------------------------------------------------------------------------
+// Copying is disabled
 
 // orderIndex holds iterators into the book's own lists. A copy would keep pointing into the
 // original, so cancelling on the copy would corrupt memory. Copying must not compile.
@@ -18,6 +28,9 @@ TEST_CASE("OrderBook can still be created and used after copying is disabled") {
     CHECK(book.hasOrder(1));
 }
 
+// ---------------------------------------------------------------------------------
+// Helpers
+
 namespace {
 Order limit(int id, OrderSide side, double price, int64_t qty) {
     return Order(id, side, toTicks(price), qty, OrderType::LIMIT);
@@ -29,9 +42,8 @@ constexpr auto BUY = OrderSide::BUY;
 constexpr auto SELL = OrderSide::SELL;
 }  // namespace
 
-// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------------
 // drainTrades
-// ---------------------------------------------------------------------------
 
 TEST_CASE("drainTrades hands over each trade exactly once, in order") {
     OrderBook book;
@@ -91,9 +103,8 @@ TEST_CASE("drainTrades leaves the book and its statistics alone") {
     CHECK(book.getTrades().empty());   // the book no longer holds them
 }
 
-// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------------
 // depth
-// ---------------------------------------------------------------------------
 
 namespace {
 // bids: 100.00 x5 (two orders), 99.00 x5, 98.00 x1     asks: 101.00 x4, 102.00 x7 (two orders)
@@ -188,9 +199,8 @@ TEST_CASE("depth does not change the book") {
     CHECK(book.getTrades().empty());
 }
 
-// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------------
 // costToBuy
-// ---------------------------------------------------------------------------
 
 namespace {
 // asks: 101.00 x5 (id 1), 101.00 x5 (id 2), 102.00 x10 (id 3), 105.00 x3 (id 4)
