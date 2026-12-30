@@ -3,6 +3,7 @@
 // Used by:  include/orderbook.h and analytics.h include it. src/main.cpp builds
 //           orders from user input; the tests and the benchmark build them
 //           directly.
+//
 // Function: Defines the order side, type and status enums, the Order class (price
 //           in ticks, remaining and filled quantity, creation time) and
 //           toTicks/fromTicks, which convert between human prices and integer ticks

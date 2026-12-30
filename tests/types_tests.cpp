@@ -2,6 +2,7 @@
 // ---------------------------------------------------------------------------------
 // Used by:  ctest, through the `tests` target in CMakeLists.txt (run by
 //           scripts/check.sh).
+//
 // Function: Checks the properties docs/SPEC.md section 4 relies on: the aliases are
 //           the types the spec says, and no price, order value or balance can
 //           overflow int64_t. Most checks are static_asserts, so a bad limit fails

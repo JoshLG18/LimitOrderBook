@@ -2,6 +2,7 @@
 // ---------------------------------------------------------------------------------
 // Used by:  ctest, through the `tests` target in CMakeLists.txt (run by
 //           scripts/check.sh).
+//
 // Function: Covers what docs/SPEC.md section 5 adds to include/orderbook.h: copying
 //           disabled, drainTrades, depth and costToBuy. The existing matching tests
 //           stay in tests/tests.cpp.

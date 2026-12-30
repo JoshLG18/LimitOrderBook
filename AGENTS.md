@@ -40,6 +40,7 @@ Catch2 3 is needed for the tests (`brew install catch2` on macOS).
 // ----- <short title> -------------------------------------------------------------
 // ---------------------------------------------------------------------------------
 // Used by:  where it is included, called or run
+//
 // Function: what it does, in plain terms
 // ---------------------------------------------------------------------------------
 

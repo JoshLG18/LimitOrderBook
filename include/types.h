@@ -3,6 +3,7 @@
 // Used by:  include/orderbook.h uses Ticks and Quantity. The account, command and
 //           exchange headers (docs/SPEC.md sections 6-7) will use all of it.
 //           tests/types_tests.cpp checks that the limits cannot overflow.
+//
 // Function: Gives plain values meaningful names (`Ticks price`, not `int64_t
 //           price`) and fixes the size limits that keep every price, balance and
 //           total inside int64_t. docs/SPEC.md section 4 explains why each limit

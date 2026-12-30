@@ -3,6 +3,7 @@
 // Used by:  built as the `benchmark` target in CMakeLists.txt and run by hand
 //           (build/benchmark). AGENTS.md requires rerunning it after any OrderBook
 //           change.
+//
 // Function: Generates a fixed-seed workload before any timing starts (70% limit
 //           orders, 10% market orders, 20% cancellations, 1,000,000 operations).
 //           Each run uses a fresh OrderBook and makes two passes over the same

@@ -2,6 +2,7 @@
 // ---------------------------------------------------------------------------------
 // Used by:  ctest, through the `tests` target in CMakeLists.txt (run by
 //           scripts/check.sh).
+//
 // Function: Checks the matching rules in include/orderbook.h: price-time priority,
 //           execution at the resting order's price, cancels, market orders, input
 //           validation, fixed-point prices and analytics. Tests for the members

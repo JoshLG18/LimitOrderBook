@@ -2,8 +2,9 @@
 # ----- Local build and test check -------------------------------------------------
 # ----------------------------------------------------------------------------------
 # Used by:  run by hand before every commit (see AGENTS.md). There is no hosted CI.
+#
 # Function: Builds and tests the project plainly, then again under the address and
-#           undefined- behaviour sanitizers. `--tsan` adds the thread sanitizer once
+#           undefined-behaviour sanitizers. `--tsan` adds the thread sanitizer once
 #           the daemon exists. Each configuration builds in its own directory under
 #           build-check/. Exits non-zero on the first failure.
 # ----------------------------------------------------------------------------------

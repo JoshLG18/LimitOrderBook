@@ -2,6 +2,7 @@
 // ---------------------------------------------------------------------------------
 // Used by:  include/orderbook.h owns one (OrderBook::analytics) and updates it on
 //           every order and trade. src/main.cpp prints its summary.
+//
 // Function: Counts trades, volume, orders per side and match latency, and works out
 //           VWAP, bid-ask spread and average latency from them.
 // ---------------------------------------------------------------------------------

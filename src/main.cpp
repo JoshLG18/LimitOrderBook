@@ -1,6 +1,7 @@
 // ----- Interactive command-line front end for the order book ---------------------
 // ---------------------------------------------------------------------------------
 // Used by:  built as the `main` target in CMakeLists.txt and run by hand.
+//
 // Function: Runs a menu loop to add and cancel orders and to show the book, the
 //           trades and the analytics. Checks the user's input, then hands
 //           everything to OrderBook; it contains no matching logic.
