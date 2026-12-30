@@ -33,5 +33,22 @@ Catch2 3 is needed for the tests (`brew install catch2` on macOS).
 ## Conventions
 
 - C++20, header-only engine in `include/`. Money and prices are integers (ticks), never floating point.
-- New headers use `#pragma once`. The older headers keep their `#ifndef` guards; do not convert them.
+- Every header uses `#pragma once`, never `#ifndef` include guards.
+- Every C++ file (and shell script) starts with a banner, and its major sections are separated by dashed lines. Copy the style of `include/types.h`:
+
+```
+// ----- <short title> -------------------------------------------------------------
+// ---------------------------------------------------------------------------------
+// Used by:  where it is included, called or run
+// Function: what it does, in plain terms
+// ---------------------------------------------------------------------------------
+
+#pragma once
+...
+
+// ---------------------------------------------------------------------------------
+// Section name
+```
+
+  Lines are 84 columns wide. Inside a class, indent the divider and put "Public:" or "Private:" in its name. Keep `Used by` accurate when a file gains a new user, and say "will be used by" only for things the spec has planned.
 - Commit messages: short, imperative ("Add X", "Fix Y"), explaining why more than what.
