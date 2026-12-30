@@ -121,6 +121,12 @@ private:
 public:
     Analytics analytics;
 
+    // orderIndex holds iterators into this book's own lists. A copy's iterators would point into
+    // the original, so cancelling on the copy would corrupt memory. Copying is therefore disabled.
+    OrderBook() = default;
+    OrderBook(const OrderBook&) = delete;
+    OrderBook& operator=(const OrderBook&) = delete;
+
     // best prices are empty when that side of the book has no orders
     std::optional<double> getBestBid() const {
         if (bids.empty()) return std::nullopt;
