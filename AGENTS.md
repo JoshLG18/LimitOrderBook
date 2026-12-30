@@ -33,4 +33,5 @@ Catch2 3 is needed for the tests (`brew install catch2` on macOS).
 ## Conventions
 
 - C++20, header-only engine in `include/`. Money and prices are integers (ticks), never floating point.
+- New headers use `#pragma once`. The older headers keep their `#ifndef` guards; do not convert them.
 - Commit messages: short, imperative ("Add X", "Fix Y"), explaining why more than what.
