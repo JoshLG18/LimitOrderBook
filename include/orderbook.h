@@ -77,6 +77,7 @@ private:
     // Does the incoming order's limit allow trading at levelPrice? Market orders accept any price.
     static bool crosses(const Order& incoming, int64_t levelPrice) {
         if (incoming.type == OrderType::MARKET) return true;
+
         return incoming.side == OrderSide::BUY ? levelPrice <= incoming.price
                                                : levelPrice >= incoming.price;
     }
@@ -85,34 +86,45 @@ private:
     // Trades always execute at the resting (maker) order's price.
     template <typename Book>
     void sweep(Order& incoming, Book& opposite, std::chrono::high_resolution_clock::time_point start) {
+
+        // loop through as long as the incoming has quantity and there are restings
         while (incoming.quantity > 0 && !opposite.empty()) {
-            auto levelIt = opposite.begin();
-            const int64_t levelPrice = levelIt->first;
-            if (!crosses(incoming, levelPrice)) break;
 
-            Level& level = levelIt->second;
-            Order& resting = level.front();
-            const int64_t tradeQty = std::min(incoming.quantity, resting.quantity);
+            // get the best price level from the opposite side
+            auto levelIt = opposite.begin(); // best price level (highest bid or lowest ask)
+            const int64_t levelPrice = levelIt->first; // the price of the best resting order
+            if (!crosses(incoming, levelPrice)) break; // incoming order's limit does not cross the best resting price
 
+            Level& level = levelIt->second; // the list of resting orders at that price level
+            Order& resting = level.front(); // the oldest resting order at that price level
+            const int64_t tradeQty = std::min(incoming.quantity, resting.quantity); // set the trade quantity to the smaller of the two orders
+
+            // record the trade and update the orders
             const bool incomingIsBuy = incoming.side == OrderSide::BUY;
             const auto end = std::chrono::high_resolution_clock::now();
             const auto latency = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
+
             trades.push_back(Trade{
                 incomingIsBuy ? incoming.id : resting.id,
                 incomingIsBuy ? resting.id : incoming.id,
                 tradeQty, levelPrice, latency,
                 std::chrono::duration_cast<std::chrono::nanoseconds>(end.time_since_epoch())});
+
             analytics.recordTrade(trades.back());
 
+            // update the orders' quantities and filled quantities
             incoming.quantity -= tradeQty;
             resting.quantity -= tradeQty;
             incoming.filledQty += tradeQty;
             resting.filledQty += tradeQty;
 
+            // update the resting order's status and remove it from the book if fully filled
             if (resting.quantity == 0) {
                 resting.status = OrderStatus::FILLED;
-                orderIndex.erase(resting.id);
-                level.pop_front();
+
+                orderIndex.erase(resting.id); // remove it from the index before erasing it from the book
+                level.pop_front(); // remove the fully filled resting order from the price level
+
                 if (level.empty()) opposite.erase(levelIt); // remove empty price levels
             } else {
                 resting.status = OrderStatus::PARTIAL;
@@ -122,9 +134,9 @@ private:
 
     template <typename Book>
     void rest(Order& order, Book& book) {
-        Level& level = book[order.price];
-        level.push_back(order);
-        orderIndex[order.id] = Locator{order.side, order.price, std::prev(level.end())};
+        Level& level = book[order.price]; // creates the price level in the book if it does not exist
+        level.push_back(order); // add the order to the end of the list at that price
+        orderIndex[order.id] = Locator{order.side, order.price, std::prev(level.end())}; // store the order's location in the index
     }
 
     template <typename Book>
@@ -171,6 +183,7 @@ public:
     AddResult addOrder(Order order) {
         auto start = std::chrono::high_resolution_clock::now();
 
+        // validate the order being added
         AddResult result;
         if (order.quantity <= 0) result.status = AddStatus::INVALID_QUANTITY;
         else if (order.type == OrderType::LIMIT && order.price <= 0) result.status = AddStatus::INVALID_PRICE;
@@ -179,14 +192,17 @@ public:
 
         analytics.recordOrder(order.side);
 
+        // depending on the side of the incoming order, sweep opposing trades
         if (order.side == OrderSide::BUY) sweep(order, asks, start);
         else sweep(order, bids, start);
 
+        // if the order is not full filled, either rest it (limit) or cancel it (market)
         if (order.quantity > 0) {
             if (order.type == OrderType::LIMIT) {
                 order.status = order.filledQty > 0 ? OrderStatus::PARTIAL : OrderStatus::PENDING;
                 if (order.side == OrderSide::BUY) rest(order, bids);
                 else rest(order, asks);
+
             } else {
                 order.status = OrderStatus::CANCELLED; // market orders never rest
             }
@@ -194,28 +210,37 @@ public:
             order.status = OrderStatus::FILLED;
         }
 
+        // fill in the result to return to the caller
         result.orderStatus = order.status;
         result.filledQty = order.filledQty;
         result.remainingQty = order.quantity;
+
         return result;
     }
 
-    // Cancel a resting order by ID in O(1). Returns false if there is no such resting order.
+    // Cancel a resting order by ID in O(1). 
+    // Returns false if there is no such resting order.
     bool cancelOrder(int orderId) {
-        auto indexIt = orderIndex.find(orderId);
-        if (indexIt == orderIndex.end()) return false;
+        auto indexIt = orderIndex.find(orderId); // find the order in the index returning the iterator to the map entry
+        if (indexIt == orderIndex.end()) return false; // not found
 
-        const Locator loc = indexIt->second;
+        // erase the order from the book and the index
+        const Locator loc = indexIt->second; // copy the locator that is the value in the map entry
         auto cancelFrom = [&](auto& book) {
-            auto levelIt = book.find(loc.price);
-            loc.it->status = OrderStatus::CANCELLED;
-            levelIt->second.erase(loc.it);
-            if (levelIt->second.empty()) book.erase(levelIt);
+            auto levelIt = book.find(loc.price); // creates an iterator to the price level in the book
+
+            loc.it->status = OrderStatus::CANCELLED; // mark the order as cancelled in the book
+            levelIt->second.erase(loc.it); // erase the order from the level
+            if (levelIt->second.empty()) book.erase(levelIt); // remove the price level if empty
         };
+
+        // cancel the order from the appropriate side of the book
         if (loc.side == OrderSide::BUY) cancelFrom(bids);
         else cancelFrom(asks);
 
+        // erase the order from the index
         orderIndex.erase(indexIt);
+
         return true;
     }
 
@@ -256,17 +281,23 @@ public:
     // The best `levels` prices on each side, as data (showOrderBook only prints).
     // Costs O(levels + orders in those levels). Does not change the book.
     Depth depth(size_t levels) const {
-        auto collect = [levels](const auto& book, std::vector<DepthLevel>& out) {
-            for (const auto& [price, level] : book) {
-                if (out.size() == levels) break;
-                Quantity total = 0;
-                for (const Order& o : level) total += o.quantity;
-                out.push_back(DepthLevel{price, total, static_cast<int>(level.size())});
-            }
-        };
         Depth d;
-        collect(bids, d.bids);   // bids are stored highest first, asks lowest first,
-        collect(asks, d.asks);   // so "best first" is just the map's own order
+
+        // loop through the bids and asks adding up the total quantity at each price level until we reach the requested number of levels
+        for (const auto& [price, level] : bids) {
+            if (d.bids.size() == levels) break;
+            Quantity total = 0;
+            for (const Order& o : level) total += o.quantity;
+            d.bids.push_back(DepthLevel{price, total, static_cast<int>(level.size())});
+        }
+
+        for (const auto& [price, level] : asks) {
+            if (d.asks.size() == levels) break;
+            Quantity total = 0;
+            for (const Order& o : level) total += o.quantity;
+            d.asks.push_back(DepthLevel{price, total, static_cast<int>(level.size())});
+        }
+
         return d;
     }
 
@@ -276,8 +307,10 @@ public:
     // Walks the asks best price first without changing them. Assumes the limits in types.h, which
     // keep price * quantity far below the int64_t maximum.
     struct BuyQuote { Quantity available; Ticks cost; };
+
     BuyQuote costToBuy(Quantity wanted) const {
-        BuyQuote quote{0, 0};
+        BuyQuote quote{0, 0}; 
+
         for (const auto& [price, level] : asks) {
             for (const Order& resting : level) {
                 if (quote.available >= wanted) return quote;
@@ -286,6 +319,7 @@ public:
                 quote.cost += take * price;
             }
         }
+        
         return quote;
     }
 
