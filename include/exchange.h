@@ -92,7 +92,69 @@ public:
     CommandResult apply(const Command& command);
 
     // Place an order: check it, set money aside, match it, settle the trades.
-    SubmitResult submit(const SubmitOrder& request);
+    SubmitResult submit(const SubmitOrder& request) {
+        // Who is asking?
+        Account* account = findAccount(request.account);
+        if (account == nullptr) {
+            // There is nobody to tell, so no event is announced.
+            SubmitResult result;
+            result.reject = Reject{RejectReason::UNKNOWN_ACCOUNT};
+            return result;
+        }
+
+        // Have they sent this before?
+        std::optional<RememberedOrder> seen =
+            account->findRemembered(request.clientOrderId);
+        if (seen.has_value()) {
+            if (!(seen->request == request)) {
+                return refuseOrder(request, Reject{RejectReason::CLIENT_ID_REUSED});
+            }
+            SubmitResult original = seen->result;       // a retry: answer again
+            original.duplicate = true;
+            return original;
+        }
+
+        // Is the order allowed, and can the trader afford it?
+        std::optional<Reject> problem = validate(*account, request);
+        if (problem.has_value()) return refuseOrder(request, *problem);
+
+        int64_t reserved = 0;
+        problem = reserveFor(*account, request, reserved);
+        if (problem.has_value()) return refuseOrder(request, *problem);
+
+        // From here on the order is accepted, and nothing can fail except a bug.
+        // Record it.
+        const OrderId id = nextOrderId_;
+        ++nextOrderId_;
+        openOrders_.emplace(
+            id, OpenOrder{id, request.account, request.symbol, request.side,
+                          request.type, request.price, request.quantity,
+                          request.quantity, reserved});
+        account->addOpenOrder(id);
+        emit(request.account, OrderAccepted{id, request});
+
+        // Match it against the book.
+        Market& market = markets_.at(request.symbol);
+        const Order order(id, request.side, request.price, request.quantity,
+                          request.type);
+        const AddResult added = market.book.addOrder(order);
+        if (!added.accepted()) {
+            throw std::logic_error("the order book refused a validated order");
+        }
+        market.book.drainTrades(tradeBuffer_);
+        if (!tradeBuffer_.empty()) {
+            throw std::logic_error("orders that trade are not built yet");
+        }
+
+        // Reply, and remember the order so that a retry can be answered again.
+        SubmitResult result;
+        result.order = id;
+        result.status = added.orderStatus;
+        result.filled = added.filledQty;
+        result.remaining = added.remainingQty;
+        account->remember(request, result);
+        return result;
+    }
 
     // Cancel a resting order and release what was set aside for it.
     CancelResult cancel(const CancelOrder& request);
@@ -213,7 +275,16 @@ public:
     }
 
     // One account's live orders, lowest order ID first.
-    std::vector<OpenOrder> openOrders(AccountId id) const;
+    std::vector<OpenOrder> openOrders(AccountId id) const {
+        std::vector<OpenOrder> orders;
+        const Account* account = findAccount(id);
+        if (account == nullptr) return orders;
+
+        for (OrderId orderId : account->openOrderIds()) {
+            orders.push_back(openOrders_.at(orderId));
+        }
+        return orders;
+    }
 
     // Whether trading is paused.
     bool halted() const { return halted_; }
@@ -265,6 +336,51 @@ public:
                        symbol + " shares that were deposited";
             }
         }
+
+        // Every open order belongs to an account that lists it, and what is set
+        // aside for the orders adds up to what the account has reserved.
+        std::map<AccountId, Ticks> cashReservedForOrders;
+        std::map<std::pair<AccountId, Symbol>, Quantity> sharesReservedForOrders;
+        for (const auto& [orderId, order] : openOrders_) {
+            const std::string which = "order " + std::to_string(orderId);
+
+            const Account* owner = findAccount(order.account);
+            if (owner == nullptr) {
+                return which + " belongs to an account that does not exist";
+            }
+            if (owner->openOrderIds().count(orderId) == 0) {
+                return which + " is not in its account's list of open orders";
+            }
+            if (order.side == OrderSide::BUY) {
+                cashReservedForOrders[order.account] += order.reserved;
+            } else {
+                const auto key = std::make_pair(order.account, order.symbol);
+                sharesReservedForOrders[key] += order.reserved;
+            }
+        }
+        for (const auto& [id, account] : accounts_) {
+            const std::string who = "account " + std::to_string(id);
+
+            for (OrderId orderId : account.openOrderIds()) {
+                if (openOrders_.count(orderId) == 0) {
+                    return who + " lists order " + std::to_string(orderId) +
+                           ", which does not exist";
+                }
+            }
+            if (account.cash().reserved() != cashReservedForOrders[id]) {
+                return who + " has " + std::to_string(account.cash().reserved()) +
+                       " cash reserved but its orders account for " +
+                       std::to_string(cashReservedForOrders[id]);
+            }
+            for (const auto& [symbol, balance] : account.allShares()) {
+                const Quantity forOrders = sharesReservedForOrders[{id, symbol}];
+                if (balance.reserved() != forOrders) {
+                    return who + " has " + std::to_string(balance.reserved()) +
+                           " " + symbol + " shares reserved but its orders " +
+                           "account for " + std::to_string(forOrders);
+                }
+            }
+        }
         return std::nullopt;
     }
 
@@ -274,12 +390,71 @@ private:
 
     // Is the order allowed? Returns the reason if not.
     std::optional<Reject> validate(const Account& account,
-                                   const SubmitOrder& request) const;
+                                   const SubmitOrder& request) const {
+        if (halted_) return Reject{RejectReason::HALTED};
+
+        if (!isValidClientId(request.clientOrderId)) {
+            return Reject{RejectReason::INVALID_CLIENT_ID};
+        }
+
+        if (!isValidSymbol(request.symbol)) {
+            return Reject{RejectReason::INVALID_SYMBOL};
+        }
+        if (markets_.count(request.symbol) == 0) {
+            return Reject{RejectReason::UNKNOWN_SYMBOL};
+        }
+
+        if (request.quantity < 1 || request.quantity > kMaxQuantity) {
+            return Reject{RejectReason::INVALID_QUANTITY};
+        }
+
+        if (request.type == OrderType::LIMIT) {
+            if (request.price < 1 || request.price > kMaxPrice) {
+                return Reject{RejectReason::INVALID_PRICE};
+            }
+        } else if (request.price != 0) {
+            return Reject{RejectReason::INVALID_PRICE};   // a market has no price
+        }
+
+        if (account.openOrderCount() >= kMaxOpenOrders) {
+            return Reject{RejectReason::TOO_MANY_OPEN_ORDERS};
+        }
+        return std::nullopt;
+    }
 
     // Set aside the cash (a buy) or shares (a sell) the order needs. Returns the
     // reason if there is not enough, and sets `reserved` to the amount set aside.
     std::optional<Reject> reserveFor(Account& account, const SubmitOrder& request,
-                                     int64_t& reserved);
+                                     int64_t& reserved) {
+        if (request.type != OrderType::LIMIT) {
+            throw std::logic_error("market orders are not built yet");
+        }
+
+        if (request.side == OrderSide::BUY) {
+            // A limit buy can cost at most its price for every share.
+            const int64_t needed = request.price * request.quantity;
+            if (!account.cash().reserve(needed)) {
+                return Reject{RejectReason::INSUFFICIENT_CASH, needed,
+                              account.cash().available()};
+            }
+            reserved = needed;
+        } else {
+            // Look before asking for the balance: asking creates an empty one, and
+            // a refused order must leave the account exactly as it was.
+            const std::map<Symbol, Balance>& held = account.allShares();
+            int64_t available = 0;
+            if (held.count(request.symbol) > 0) {
+                available = held.at(request.symbol).available();
+            }
+            if (available < request.quantity) {
+                return Reject{RejectReason::INSUFFICIENT_SHARES, request.quantity,
+                              available};
+            }
+            account.shares(request.symbol).reserve(request.quantity);
+            reserved = request.quantity;
+        }
+        return std::nullopt;
+    }
 
     // Move cash and shares between the two traders of one trade, and announce it.
     // `taker` is the order that arrived and caused the trade.
@@ -311,6 +486,16 @@ private:
         return &accounts_.at(id);
     }
 
+    // A reply for an order that was refused. The trader is told with a private
+    // OrderRejected, and nothing else changes.
+    SubmitResult refuseOrder(const SubmitOrder& request, Reject reject) {
+        emit(request.account, OrderRejected{request, reject});
+
+        SubmitResult result;
+        result.reject = reject;
+        return result;
+    }
+
     // A reply for an admin command that was refused.
     static AdminResult refusal(RejectReason reason) {
         AdminResult result;
@@ -323,6 +508,16 @@ private:
     // that an enormous amount cannot overflow.
     static bool depositAllowed(int64_t amount, int64_t alreadyDeposited) {
         return amount > 0 && amount <= kMaxTotalSupply - alreadyDeposited;
+    }
+
+    // A client order ID is 1 to kMaxClientIdLength printable characters, with no
+    // spaces. The printable characters run from '!' to '~' in the ASCII table.
+    static bool isValidClientId(const std::string& id) {
+        if (id.empty() || id.size() > kMaxClientIdLength) return false;
+        for (char c : id) {
+            if (c < '!' || c > '~') return false;
+        }
+        return true;
     }
 
     // A symbol is 1 to kMaxSymbolLength characters, each a capital letter or a

@@ -17,31 +17,8 @@
 
 #include "exchange.h"
 #include "messages.h"
+#include "test_exchange.h"
 #include "types.h"
-
-// ---------------------------------------------------------------------------------
-// Helpers
-
-namespace {
-
-// An Exchange whose events are collected in a list, so a test can look at them.
-struct TestExchange {
-    std::vector<Event> events;
-    Exchange exchange{[this](const Event& event) { events.push_back(event); }};
-};
-
-// The event body of one kind, for example bodyAs<Deposited>(event).
-template <typename Body>
-const Body& bodyAs(const Event& event) {
-    return std::get<Body>(event.body);
-}
-
-template <typename Body>
-bool isKind(const Event& event) {
-    return std::holds_alternative<Body>(event.body);
-}
-
-}  // namespace
 
 // ---------------------------------------------------------------------------------
 // A new exchange
