@@ -32,4 +32,5 @@ inline constexpr Ticks    kMaxPrice       = 10'000'000;   // 100,000.00
 inline constexpr Quantity kMaxQuantity    = 100'000;      // per order
 inline constexpr int64_t  kMaxTotalSupply = 1'000'000'000'000'000'000;  // all cash, or all shares of one symbol
 inline constexpr size_t   kMaxOpenOrders  = 200;          // per account
+inline constexpr size_t   kMaxSymbolLength = 8;          // characters in a symbol
 
