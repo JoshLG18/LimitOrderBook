@@ -6,8 +6,9 @@
 // Function: Checks what happens when a trader places an order: every reason it can
 //           be refused, that a refusal changes nothing, that a retry gets the
 //           original reply, that an order which rests in the book has the right
-//           money set aside, and that an order which trades moves the cash and
-//           shares, hands back any price improvement, and announces each trade.
+//           money set aside, that an order which trades moves the cash and shares,
+//           hands back any price improvement, and announces each trade, and that a
+//           market order trades what it can and cancels the rest.
 //           Every test starts with the same market: Alice (account 1) has 2,000.00
 //           in cash, Bob (account 2) has 10 ACME shares, and ACME has a market.
 //           Amounts are whole numbers: ticks for cash (100 ticks = 1.00) and shares
@@ -78,6 +79,12 @@ void checkRejectedEvent(const TestExchange& t, const SubmitOrder& request,
     REQUIRE(isKind<OrderRejected>(t.events[0]));
     CHECK(bodyAs<OrderRejected>(t.events[0]).request == request);
     CHECK(bodyAs<OrderRejected>(t.events[0]).reject.reason == reason);
+}
+
+// Bob has two sells resting: 3 shares at 100.00 and 5 shares at 101.00.
+void restTwoSells(TestExchange& t) {
+    t.exchange.submit(limitOrder(kBob, "b-1", OrderSide::SELL, 10000, 3));
+    t.exchange.submit(limitOrder(kBob, "b-2", OrderSide::SELL, 10100, 5));
 }
 
 // All the cash held by Alice and Bob together.
@@ -1012,4 +1019,276 @@ TEST_CASE("Story: Bob sells 4, Alice buys 10, and the money adds up at every ste
     CHECK(totalCash(t) == 200000);                                       // nothing created or lost
     CHECK(totalShares(t) == 10);
     CHECK_FALSE(t.exchange.findBrokenInvariant().has_value());
+}
+
+// ---------------------------------------------------------------------------------
+// Market orders: a buy
+
+TEST_CASE("A market buy that the book can fill completely pays each price in turn") {
+    TestExchange t;
+    setUp(t);
+    restTwoSells(t);
+
+    SubmitResult result = t.exchange.submit(marketOrder(kAlice, "a-1", OrderSide::BUY, 0, 6));
+
+    CHECK(result.status == OrderStatus::FILLED);
+    CHECK(result.filled == 6);
+    CHECK(result.remaining == 0);
+    REQUIRE(result.executions.size() == 2);
+    CHECK(result.executions[0].price == 10000);
+    CHECK(result.executions[0].quantity == 3);
+    CHECK(result.executions[1].price == 10100);
+    CHECK(result.executions[1].quantity == 3);
+
+    // 3 x 100.00 + 3 x 101.00 = 603.00, exactly what was set aside, so nothing comes back.
+    auto alice = t.exchange.account(kAlice);
+    CHECK(alice->cash.available() == 139700);
+    CHECK(alice->cash.reserved() == 0);
+    CHECK(alice->shares.at("ACME").available() == 6);
+    CHECK(t.exchange.openOrders(kAlice).empty());
+
+    auto bob = t.exchange.account(kBob);
+    CHECK(bob->cash.available() == 60300);
+    auto bobsOrders = t.exchange.openOrders(kBob);
+    REQUIRE(bobsOrders.size() == 1);
+    CHECK(bobsOrders[0].remaining == 2);                    // 2 of the 5 at 101.00 are left
+
+    auto market = t.exchange.markets()[0];
+    CHECK(market.lastPrice == Ticks{10100});
+    CHECK(market.volume == 6);
+    CHECK(market.bestAsk == Ticks{10100});
+    CHECK_FALSE(t.exchange.findBrokenInvariant().has_value());
+}
+
+TEST_CASE("A market buy that is filled completely announces no cancel") {
+    TestExchange t;
+    setUp(t);
+    restTwoSells(t);
+    t.events.clear();
+
+    t.exchange.submit(marketOrder(kAlice, "a-1", OrderSide::BUY, 0, 6));
+
+    // OrderAccepted, then three events for each of the two trades.
+    REQUIRE(t.events.size() == 7);
+    for (const Event& event : t.events) CHECK_FALSE(isKind<OrderCancelled>(event));
+}
+
+TEST_CASE("Story: a market buy for more than the book holds trades what exists and cancels the rest") {
+    TestExchange t;
+    setUp(t);
+    restTwoSells(t);                                         // 8 shares for sale in all
+    t.events.clear();
+
+    SubmitResult result = t.exchange.submit(marketOrder(kAlice, "a-1", OrderSide::BUY, 0, 10));
+
+    CHECK_FALSE(result.reject.has_value());
+    CHECK(result.order == 3);
+    CHECK(result.status == OrderStatus::CANCELLED);          // part of it was cancelled
+    CHECK(result.filled == 8);
+    CHECK(result.remaining == 2);                            // the cancelled part
+    REQUIRE(result.executions.size() == 2);
+
+    // Only the cost of the 8 shares that exist was set aside: 805.00, all of it spent.
+    auto alice = t.exchange.account(kAlice);
+    CHECK(alice->cash.available() == 119500);
+    CHECK(alice->cash.reserved() == 0);
+    CHECK(alice->shares.at("ACME").available() == 8);
+    auto bob = t.exchange.account(kBob);
+    CHECK(bob->cash.available() == 80500);
+    CHECK(bob->shares.at("ACME").available() == 2);
+
+    // A market order never rests: the book is empty again and Alice has no open orders.
+    CHECK(t.exchange.openOrders(kAlice).empty());
+    CHECK(t.exchange.openOrders(kBob).empty());
+    CHECK_FALSE(t.exchange.markets()[0].bestBid.has_value());
+    CHECK_FALSE(t.exchange.markets()[0].bestAsk.has_value());
+    CHECK(t.exchange.markets()[0].volume == 8);
+
+    // OrderAccepted, two trades of three events each, then the cancel.
+    REQUIRE(t.events.size() == 8);
+    CHECK(isKind<OrderAccepted>(t.events[0]));
+    CHECK(t.events[7].audience == kAlice);
+    REQUIRE(isKind<OrderCancelled>(t.events[7]));
+    const OrderCancelled& cancelled = bodyAs<OrderCancelled>(t.events[7]);
+    CHECK(cancelled.order == 3);
+    CHECK(cancelled.symbol == "ACME");
+    CHECK(cancelled.quantity == 2);
+    CHECK(cancelled.reason == CancelReason::MARKET_REMAINDER);
+    CHECK_FALSE(t.exchange.findBrokenInvariant().has_value());
+}
+
+TEST_CASE("A market buy sets aside only the cost of the shares that exist") {
+    TestExchange t;
+    setUp(t);
+    t.exchange.submit(limitOrder(kBob, "b-1", OrderSide::SELL, 25000, 4));   // 4 at 250.00
+
+    // She asks for 1,000 shares. Only 4 exist, costing 1,000.00, so that is all that
+    // is needed, even though 1,000 shares would cost far more than she has.
+    SubmitResult result = t.exchange.submit(marketOrder(kAlice, "a-1", OrderSide::BUY, 0, 1000));
+
+    CHECK_FALSE(result.reject.has_value());
+    CHECK(result.filled == 4);
+    CHECK(result.remaining == 996);
+    CHECK(t.exchange.account(kAlice)->cash.available() == 100000);
+    CHECK(t.exchange.account(kAlice)->cash.reserved() == 0);
+}
+
+TEST_CASE("A market buy whose cost is more than the available cash is refused") {
+    TestExchange t;
+    setUp(t);
+    t.exchange.submit(limitOrder(kBob, "b-1", OrderSide::SELL, 25000, 10));  // 10 at 250.00
+    t.events.clear();
+    SubmitOrder order = marketOrder(kAlice, "a-1", OrderSide::BUY, 0, 10);   // costs 2,500.00
+
+    SubmitResult result = t.exchange.submit(order);
+
+    checkRefused(result, RejectReason::INSUFFICIENT_CASH);
+    CHECK(result.reject->required == 250000);
+    CHECK(result.reject->available == 200000);
+    checkRejectedEvent(t, order, RejectReason::INSUFFICIENT_CASH);
+    CHECK(t.exchange.account(kAlice)->cash.available() == 200000);
+    CHECK(t.exchange.account(kBob)->shares.at("ACME").reserved() == 10);     // Bob's order untouched
+}
+
+TEST_CASE("A market buy that costs exactly all the available cash is accepted") {
+    TestExchange t;
+    setUp(t);
+    t.exchange.submit(limitOrder(kBob, "b-1", OrderSide::SELL, 25000, 10));
+
+    SubmitResult result = t.exchange.submit(marketOrder(kAlice, "a-1", OrderSide::BUY, 0, 8));   // 2,000.00
+
+    CHECK_FALSE(result.reject.has_value());
+    CHECK(result.status == OrderStatus::FILLED);
+    CHECK(t.exchange.account(kAlice)->cash.available() == 0);
+    CHECK(t.exchange.account(kAlice)->shares.at("ACME").available() == 8);
+    CHECK_FALSE(t.exchange.findBrokenInvariant().has_value());
+}
+
+// ---------------------------------------------------------------------------------
+// Market orders: a sell
+
+TEST_CASE("A market sell that the bids can fill sells at the bidder's price") {
+    TestExchange t;
+    setUp(t);
+    t.exchange.submit(limitOrder(kAlice, "a-1", OrderSide::BUY, 10000, 5));     // 5 wanted at 100.00
+
+    SubmitResult result = t.exchange.submit(marketOrder(kBob, "b-1", OrderSide::SELL, 0, 3));
+
+    CHECK(result.status == OrderStatus::FILLED);
+    CHECK(result.filled == 3);
+    REQUIRE(result.executions.size() == 1);
+    CHECK(result.executions[0].price == 10000);
+
+    auto bob = t.exchange.account(kBob);
+    CHECK(bob->cash.available() == 30000);
+    CHECK(bob->shares.at("ACME").available() == 7);
+    CHECK(bob->shares.at("ACME").reserved() == 0);
+    CHECK(t.exchange.openOrders(kBob).empty());
+
+    auto orders = t.exchange.openOrders(kAlice);                                // 2 still wanted
+    REQUIRE(orders.size() == 1);
+    CHECK(orders[0].remaining == 2);
+    CHECK(orders[0].reserved == 20000);
+    CHECK_FALSE(t.exchange.findBrokenInvariant().has_value());
+}
+
+TEST_CASE("A market sell for more than the bids want sells what it can and frees the rest") {
+    TestExchange t;
+    setUp(t);
+    t.exchange.submit(limitOrder(kAlice, "a-1", OrderSide::BUY, 10000, 5));
+    t.events.clear();
+
+    SubmitResult result = t.exchange.submit(marketOrder(kBob, "b-1", OrderSide::SELL, 0, 8));
+
+    CHECK(result.status == OrderStatus::CANCELLED);
+    CHECK(result.filled == 5);
+    CHECK(result.remaining == 3);
+
+    // 8 shares were set aside, 5 sold, and the other 3 are free again.
+    auto bob = t.exchange.account(kBob);
+    CHECK(bob->cash.available() == 50000);
+    CHECK(bob->shares.at("ACME").available() == 5);
+    CHECK(bob->shares.at("ACME").reserved() == 0);
+    CHECK(t.exchange.openOrders(kBob).empty());
+    CHECK(t.exchange.openOrders(kAlice).empty());                               // her 5 were all filled
+
+    // OrderAccepted, three events for the trade, then the cancel of the other 3.
+    REQUIRE(t.events.size() == 5);
+    CHECK(t.events[4].audience == kBob);
+    REQUIRE(isKind<OrderCancelled>(t.events[4]));
+    CHECK(bodyAs<OrderCancelled>(t.events[4]).quantity == 3);
+    CHECK(bodyAs<OrderCancelled>(t.events[4]).reason == CancelReason::MARKET_REMAINDER);
+    CHECK_FALSE(t.exchange.findBrokenInvariant().has_value());
+}
+
+// ---------------------------------------------------------------------------------
+// Market orders: nothing to trade with
+
+TEST_CASE("A market buy with no sells in the book is refused") {
+    TestExchange t;
+    setUp(t);
+    t.events.clear();
+    SubmitOrder order = marketOrder(kAlice, "a-1", OrderSide::BUY, 0, 5);
+
+    checkRefused(t.exchange.submit(order), RejectReason::NO_LIQUIDITY);
+
+    checkRejectedEvent(t, order, RejectReason::NO_LIQUIDITY);
+    checkNothingChanged(t);
+}
+
+TEST_CASE("A market sell with no buys in the book is refused") {
+    TestExchange t;
+    setUp(t);
+    t.events.clear();
+    SubmitOrder order = marketOrder(kBob, "b-1", OrderSide::SELL, 0, 5);
+
+    checkRefused(t.exchange.submit(order), RejectReason::NO_LIQUIDITY);
+
+    checkRejectedEvent(t, order, RejectReason::NO_LIQUIDITY);
+    checkNothingChanged(t);
+}
+
+TEST_CASE("Only the other side counts: resting buys do not give a market buy anything to trade with") {
+    TestExchange t;
+    setUp(t);
+    t.exchange.submit(limitOrder(kAlice, "a-1", OrderSide::BUY, 10000, 1));
+
+    checkRefused(t.exchange.submit(marketOrder(kAlice, "a-2", OrderSide::BUY, 0, 2)),
+                 RejectReason::NO_LIQUIDITY);
+}
+
+TEST_CASE("Whether there is anything to trade with is checked before the trader's means") {
+    TestExchange t;
+    setUp(t);
+
+    // Alice has no ACME shares and the book is empty: there is nothing to trade with.
+    CHECK(reasonOf(t.exchange.submit(marketOrder(kAlice, "a-1", OrderSide::SELL, 0, 1)))
+          == RejectReason::NO_LIQUIDITY);
+
+    // With a buyer in the book, the next problem is that she has no shares.
+    t.exchange.submit(limitOrder(kAlice, "a-2", OrderSide::BUY, 10000, 1));
+    CHECK(reasonOf(t.exchange.submit(marketOrder(kAlice, "a-3", OrderSide::SELL, 0, 1)))
+          == RejectReason::INSUFFICIENT_SHARES);
+}
+
+// ---------------------------------------------------------------------------------
+// Market orders: retries
+
+TEST_CASE("A retry of a market order gets the same reply and trades nothing more") {
+    TestExchange t;
+    setUp(t);
+    restTwoSells(t);
+    SubmitOrder order = marketOrder(kAlice, "a-1", OrderSide::BUY, 0, 10);
+    SubmitResult first = t.exchange.submit(order);
+    t.events.clear();
+
+    SubmitResult again = t.exchange.submit(order);
+
+    CHECK(again.duplicate);
+    CHECK(again.status == first.status);
+    CHECK(again.filled == 8);
+    CHECK(again.remaining == 2);
+    CHECK(again.executions.size() == 2);
+    CHECK(t.events.empty());
+    CHECK(t.exchange.account(kAlice)->shares.at("ACME").available() == 8);   // bought once only
 }

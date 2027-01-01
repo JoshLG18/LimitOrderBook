@@ -150,6 +150,15 @@ public:
             result.executions.push_back(Execution{trade.price, trade.quantity});
         }
 
+        // A market order never rests. Whatever the book could not trade is
+        // cancelled, and closing the order releases anything still set aside.
+        if (request.type == OrderType::MARKET && added.remainingQty > 0) {
+            emit(request.account,
+                 OrderCancelled{id, request.symbol, added.remainingQty,
+                                CancelReason::MARKET_REMAINDER});
+            closeOrder(id);
+        }
+
         // Reply, and remember the order so that a retry can be answered again.
         result.order = id;
         result.status = added.orderStatus;
@@ -363,6 +372,9 @@ public:
             if (owner->openOrderIds().count(orderId) == 0) {
                 return which + " is not in its account's list of open orders";
             }
+            if (order.type == OrderType::MARKET) {
+                return which + " is a market order, which never rests";
+            }
             if (order.remaining < 1 || order.remaining > order.original) {
                 return which + " has " + std::to_string(order.remaining) +
                        " left, which is not between 1 and its original quantity";
@@ -451,19 +463,31 @@ private:
     // reason if there is not enough, and sets `reserved` to the amount set aside.
     std::optional<Reject> reserveFor(Account& account, const SubmitOrder& request,
                                      int64_t& reserved) {
-        if (request.type != OrderType::LIMIT) {
-            throw std::logic_error("market orders are not built yet");
-        }
+        const OrderBook& book = markets_.at(request.symbol).book;
+        const bool isMarket = (request.type == OrderType::MARKET);
 
         if (request.side == OrderSide::BUY) {
-            // A limit buy can cost at most its price for every share.
-            const int64_t needed = request.price * request.quantity;
+            // A limit buy can cost at most its price for every share. A market
+            // buy has no price, so it sets aside exactly what the shares on offer
+            // would cost.
+            int64_t needed = request.price * request.quantity;
+            if (isMarket) {
+                const OrderBook::BuyQuote quote = book.costToBuy(request.quantity);
+                if (quote.available == 0) return Reject{RejectReason::NO_LIQUIDITY};
+                needed = quote.cost;
+            }
             if (!account.cash().reserve(needed)) {
                 return Reject{RejectReason::INSUFFICIENT_CASH, needed,
                               account.cash().available()};
             }
             reserved = needed;
         } else {
+            // There must be someone to sell to. This is checked before the trader's
+            // own shares.
+            if (isMarket && book.depth(1).bids.empty()) {
+                return Reject{RejectReason::NO_LIQUIDITY};
+            }
+
             // Look before asking for the balance: asking creates an empty one, and
             // a refused order must leave the account exactly as it was.
             const std::map<Symbol, Balance>& held = account.allShares();
