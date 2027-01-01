@@ -1,10 +1,12 @@
-// ----- Balance and Account: one trader's money and open orders -------------------
+// ----- Balance, Account and OpenOrder: a trader's money and orders ---------------
 // ---------------------------------------------------------------------------------
 // Used by:  The Exchange will keep one Account per trader in a map, keyed by
-//           account number. It will use an Account to find a trader's balances when
-//           an order is placed or a trade settles, and to keep track of which
-//           orders are open. tests/balance_tests.cpp and tests/account_tests.cpp
-//           test them.
+//           account number, and one OpenOrder per live order in a table keyed by
+//           order ID. It will use an Account to find a trader's balances when an
+//           order is placed or a trade settles, and an OpenOrder to find who owns
+//           an order when it trades or is cancelled. It will also ask an Account
+//           whether a client order ID has been seen before, to recognise retries.
+//           tests/balance_tests.cpp and tests/account_tests.cpp test them.
 //
 // Function: Balance tracks how much of ONE thing a trader has, either cash or the
 //           shares of one symbol. The amount is split into two piles: available
@@ -12,20 +14,26 @@
 //           moves through four methods, so a money bug can only come from four
 //           places. Account is everything the exchange knows about one trader:
 //           their account number, name, cash Balance, one Balance per symbol for
-//           shares, and the IDs of their open orders. It keeps the records and
-//           never decides whether an order is valid.
+//           shares, the IDs of their open orders, and their latest accepted orders,
+//           kept so a retry can be answered again. OpenOrder is the label on one
+//           live order: who owns it, how much is left and how much is reserved for
+//           it. Account keeps records and never decides whether an order is valid.
 // ---------------------------------------------------------------------------------
 
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
 
+#include "messages.h"
+#include "order.h"
 #include "types.h"
 
 // ---------------------------------------------------------------------------------
@@ -109,6 +117,37 @@ private:
 };
 
 // ---------------------------------------------------------------------------------
+// OpenOrder
+
+// The label on one live order: who owns it and what is set aside for it. The order
+// book only knows an order's price and quantity, so this is how the exchange finds
+// whose cash or shares to settle when the order trades or is cancelled.
+struct OpenOrder {
+    OrderId id;
+    AccountId account;      // the owner
+    Symbol symbol;
+    OrderSide side;
+    OrderType type;
+    Ticks limitPrice;       // 0 for a market order
+    Quantity original;      // the quantity when the order was placed
+    Quantity remaining;     // how many shares are still to trade
+    int64_t reserved;       // cash set aside for a buy, shares for a sell
+};
+
+// ---------------------------------------------------------------------------------
+// Remembered orders
+
+// How many accepted orders an account remembers. Older ones are forgotten first.
+inline constexpr size_t kMaxRememberedOrders = 100;
+
+// An accepted order and the reply it got, kept so that a retry can be answered with
+// the same reply.
+struct RememberedOrder {
+    SubmitOrder request;
+    SubmitResult result;
+};
+
+// ---------------------------------------------------------------------------------
 // Account
 
 class Account {
@@ -175,6 +214,40 @@ public:
     // How many live orders the trader has.
     size_t openOrderCount() const { return openOrders_.size(); }
 
+    // -----------------------------------------------------------------------------
+    // Public: remembering recent orders
+    //
+    // This is what makes a retry safe. If a reply gets lost, a trader cannot tell
+    // whether their order went through, so they send it again with the same client
+    // order ID and get the original reply back instead of a second order.
+
+    // Store an accepted order and its reply under the order's client order ID. Once
+    // kMaxRememberedOrders are stored, the oldest is forgotten to make room.
+    // Rejected orders are not stored, so a trader can fix the problem and reuse
+    // the ID.
+    // Throws std::logic_error if that client order ID is already stored.
+    void remember(const SubmitOrder& request, const SubmitResult& result) {
+        if (findRemembered(request.clientOrderId).has_value()) {
+            throw std::logic_error("client order ID is already remembered");
+        }
+        recentOrders_.push_back(RememberedOrder{request, result});
+        if (recentOrders_.size() > kMaxRememberedOrders) {
+            recentOrders_.pop_front();
+        }
+    }
+
+    // The stored order and reply for a client order ID, or nothing if that ID is
+    // not remembered.
+    std::optional<RememberedOrder> findRemembered(
+        const std::string& clientOrderId) const {
+        for (const RememberedOrder& remembered : recentOrders_) {
+            if (remembered.request.clientOrderId == clientOrderId) {
+                return remembered;
+            }
+        }
+        return std::nullopt;
+    }
+
 private:
     // -----------------------------------------------------------------------------
     // Private: the records
@@ -184,4 +257,5 @@ private:
     Balance cash_;
     std::map<Symbol, Balance> shares_;
     std::set<OrderId> openOrders_;
+    std::deque<RememberedOrder> recentOrders_;   // oldest first
 };

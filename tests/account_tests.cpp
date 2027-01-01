@@ -4,9 +4,10 @@
 //           scripts/check.sh).
 //
 // Function: Checks what an Account keeps about one trader: the account number and
-//           name, the cash balance, one share balance per symbol, and the IDs of the
-//           live orders. Amounts are whole numbers: ticks for cash (100 ticks =
-//           1.00) and shares for stock.
+//           name, the cash balance, one share balance per symbol, the IDs of the
+//           live orders, and the latest accepted orders it remembers so that a
+//           retry can be answered again. Amounts are whole numbers: ticks for cash
+//           (100 ticks = 1.00) and shares for stock.
 // ---------------------------------------------------------------------------------
 
 #include <catch2/catch_all.hpp>
@@ -226,4 +227,142 @@ TEST_CASE("Story: Alice buys 10 ACME, 4 trade, and she cancels the other 6") {
     CHECK(alice.cash().reserved() == 0);
     CHECK(alice.shares("ACME").total() == 4);
     CHECK(alice.openOrderCount() == 0);
+}
+
+// ---------------------------------------------------------------------------------
+// Remembered orders
+
+namespace {
+
+SubmitOrder makeRequest(const std::string& clientOrderId) {
+    return SubmitOrder{1, clientOrderId, "ACME", OrderSide::BUY, OrderType::LIMIT, 10100, 10};
+}
+
+SubmitResult makeResult(OrderId order) {
+    SubmitResult result;
+    result.order = order;
+    result.status = OrderStatus::PARTIAL;
+    result.filled = 4;
+    result.remaining = 6;
+    result.executions.push_back(Execution{10050, 4});
+    return result;
+}
+
+}  // namespace
+
+TEST_CASE("Nothing is remembered in a new account") {
+    Account alice(1, "alice");
+
+    CHECK_FALSE(alice.findRemembered("a-17").has_value());
+}
+
+TEST_CASE("A remembered order can be found again with its reply") {
+    Account alice(1, "alice");
+    alice.remember(makeRequest("a-17"), makeResult(18));
+
+    auto found = alice.findRemembered("a-17");
+
+    REQUIRE(found.has_value());
+    CHECK(found->request == makeRequest("a-17"));
+    CHECK(found->result.order == 18);
+    CHECK(found->result.status == OrderStatus::PARTIAL);
+    CHECK(found->result.filled == 4);
+    CHECK(found->result.remaining == 6);
+    REQUIRE(found->result.executions.size() == 1);
+    CHECK(found->result.executions[0].price == 10050);
+    CHECK(found->result.executions[0].quantity == 4);
+}
+
+TEST_CASE("Each client order ID finds its own order") {
+    Account alice(1, "alice");
+    alice.remember(makeRequest("a-1"), makeResult(11));
+    alice.remember(makeRequest("a-2"), makeResult(12));
+    alice.remember(makeRequest("a-3"), makeResult(13));
+
+    CHECK(alice.findRemembered("a-1")->result.order == 11);
+    CHECK(alice.findRemembered("a-2")->result.order == 12);
+    CHECK(alice.findRemembered("a-3")->result.order == 13);
+}
+
+TEST_CASE("An ID that was never remembered is not found, even if others are") {
+    Account alice(1, "alice");
+    alice.remember(makeRequest("a-1"), makeResult(11));
+
+    CHECK_FALSE(alice.findRemembered("a-2").has_value());
+}
+
+TEST_CASE("Remembering an ID that is already remembered is a bug and changes nothing") {
+    Account alice(1, "alice");
+    alice.remember(makeRequest("a-17"), makeResult(18));
+
+    CHECK_THROWS_AS(alice.remember(makeRequest("a-17"), makeResult(99)), std::logic_error);
+    CHECK(alice.findRemembered("a-17")->result.order == 18);
+}
+
+TEST_CASE("Different accounts remember separately") {
+    Account alice(1, "alice");
+    Account bob(2, "bob");
+    alice.remember(makeRequest("a-17"), makeResult(18));
+
+    CHECK_FALSE(bob.findRemembered("a-17").has_value());
+}
+
+TEST_CASE("An account remembers up to the limit and forgets nothing before that") {
+    Account alice(1, "alice");
+    for (size_t i = 0; i < kMaxRememberedOrders; ++i) {
+        alice.remember(makeRequest("a-" + std::to_string(i)), makeResult(static_cast<OrderId>(i)));
+    }
+
+    for (size_t i = 0; i < kMaxRememberedOrders; ++i) {
+        CHECK(alice.findRemembered("a-" + std::to_string(i)).has_value());
+    }
+}
+
+TEST_CASE("Past the limit the oldest order is forgotten first") {
+    Account alice(1, "alice");
+    const size_t total = kMaxRememberedOrders + 50;
+    for (size_t i = 0; i < total; ++i) {
+        alice.remember(makeRequest("a-" + std::to_string(i)), makeResult(static_cast<OrderId>(i)));
+    }
+
+    // The first 50 are gone. The latest kMaxRememberedOrders are still there.
+    for (size_t i = 0; i < 50; ++i) {
+        CHECK_FALSE(alice.findRemembered("a-" + std::to_string(i)).has_value());
+    }
+    for (size_t i = 50; i < total; ++i) {
+        CHECK(alice.findRemembered("a-" + std::to_string(i)).has_value());
+    }
+}
+
+TEST_CASE("A forgotten ID can be remembered again") {
+    Account alice(1, "alice");
+    for (size_t i = 0; i <= kMaxRememberedOrders; ++i) {        // one past the limit
+        alice.remember(makeRequest("a-" + std::to_string(i)), makeResult(static_cast<OrderId>(i)));
+    }
+    REQUIRE_FALSE(alice.findRemembered("a-0").has_value());     // the oldest was forgotten
+
+    alice.remember(makeRequest("a-0"), makeResult(500));
+
+    CHECK(alice.findRemembered("a-0")->result.order == 500);
+}
+
+TEST_CASE("Story: Alice retries an order, and reuses the ID for a different order") {
+    Account alice(1, "alice");
+
+    // Her order a-17 was accepted: 4 shares traded and 6 are resting.
+    const SubmitOrder original = makeRequest("a-17");
+    alice.remember(original, makeResult(18));
+
+    // The reply was lost, so she sends exactly the same request again.
+    auto retry = alice.findRemembered("a-17");
+    REQUIRE(retry.has_value());
+    CHECK(retry->request == original);           // a genuine retry: answer with the stored reply
+    CHECK(retry->result.order == 18);
+
+    // Later she sends a different order with the same ID.
+    SubmitOrder different = original;
+    different.quantity = 500;
+    auto clash = alice.findRemembered("a-17");
+    REQUIRE(clash.has_value());
+    CHECK_FALSE(clash->request == different);    // the stored request does not match it
 }
