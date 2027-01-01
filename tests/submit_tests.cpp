@@ -5,11 +5,13 @@
 //
 // Function: Checks what happens when a trader places an order: every reason it can
 //           be refused, that a refusal changes nothing, that a retry gets the
-//           original reply, and that an order which rests in the book has the right
-//           money set aside. Every test starts with the same market: Alice (account
-//           1) has 2,000.00 in cash, Bob (account 2) has 10 ACME shares, and ACME
-//           has a market. Amounts are whole numbers: ticks for cash (100 ticks =
-//           1.00) and shares for stock.
+//           original reply, that an order which rests in the book has the right
+//           money set aside, and that an order which trades moves the cash and
+//           shares, hands back any price improvement, and announces each trade.
+//           Every test starts with the same market: Alice (account 1) has 2,000.00
+//           in cash, Bob (account 2) has 10 ACME shares, and ACME has a market.
+//           Amounts are whole numbers: ticks for cash (100 ticks = 1.00) and shares
+//           for stock.
 // ---------------------------------------------------------------------------------
 
 #include <catch2/catch_all.hpp>
@@ -76,6 +78,20 @@ void checkRejectedEvent(const TestExchange& t, const SubmitOrder& request,
     REQUIRE(isKind<OrderRejected>(t.events[0]));
     CHECK(bodyAs<OrderRejected>(t.events[0]).request == request);
     CHECK(bodyAs<OrderRejected>(t.events[0]).reject.reason == reason);
+}
+
+// All the cash held by Alice and Bob together.
+Ticks totalCash(const TestExchange& t) {
+    return t.exchange.account(kAlice)->cash.total() + t.exchange.account(kBob)->cash.total();
+}
+
+// All the ACME shares held by Alice and Bob together. Alice has no ACME balance until
+// she first receives some.
+Quantity totalShares(const TestExchange& t) {
+    Quantity total = t.exchange.account(kBob)->shares.at("ACME").total();
+    auto alice = t.exchange.account(kAlice);
+    if (alice->shares.count("ACME") > 0) total += alice->shares.at("ACME").total();
+    return total;
 }
 
 // Nobody's money, orders or prices have changed since setUp.
@@ -565,5 +581,435 @@ TEST_CASE("Story: Alice's order is too big, so she halves it and sends it again"
     REQUIRE(t.events.size() == 2);
     CHECK(isKind<OrderRejected>(t.events[0]));
     CHECK(isKind<OrderAccepted>(t.events[1]));
+    CHECK_FALSE(t.exchange.findBrokenInvariant().has_value());
+}
+
+// ---------------------------------------------------------------------------------
+// Trading: a buy meets a resting sell
+
+TEST_CASE("A buy that meets a resting sell trades at the resting price") {
+    TestExchange t;
+    setUp(t);
+    t.exchange.submit(limitOrder(kBob, "b-1", OrderSide::SELL, 10050, 4));
+
+    SubmitResult result = t.exchange.submit(limitOrder(kAlice, "a-1", OrderSide::BUY, 10100, 10));
+
+    CHECK_FALSE(result.reject.has_value());
+    CHECK(result.order == 2);
+    CHECK(result.status == OrderStatus::PARTIAL);
+    CHECK(result.filled == 4);
+    CHECK(result.remaining == 6);                   // 6 are resting in the book
+    REQUIRE(result.executions.size() == 1);
+    CHECK(result.executions[0].price == 10050);     // Bob's price, not Alice's limit
+    CHECK(result.executions[0].quantity == 4);
+}
+
+TEST_CASE("The buyer pays the resting price and gets back the difference to her limit") {
+    TestExchange t;
+    setUp(t);
+    t.exchange.submit(limitOrder(kBob, "b-1", OrderSide::SELL, 10050, 4));
+
+    t.exchange.submit(limitOrder(kAlice, "a-1", OrderSide::BUY, 10100, 10));
+
+    // She set aside 1,010.00. The 4 shares cost 402.00, and she paid 2.00 less than her
+    // limit, so 2.00 comes back. The other 6 shares keep 606.00 set aside.
+    auto alice = t.exchange.account(kAlice);
+    CHECK(alice->cash.available() == 99200);
+    CHECK(alice->cash.reserved() == 60600);
+    CHECK(alice->shares.at("ACME").available() == 4);
+    CHECK_FALSE(t.exchange.findBrokenInvariant().has_value());
+}
+
+TEST_CASE("The seller receives the cash and gives up the reserved shares") {
+    TestExchange t;
+    setUp(t);
+    t.exchange.submit(limitOrder(kBob, "b-1", OrderSide::SELL, 10050, 4));
+
+    t.exchange.submit(limitOrder(kAlice, "a-1", OrderSide::BUY, 10100, 10));
+
+    auto bob = t.exchange.account(kBob);
+    CHECK(bob->cash.available() == 40200);
+    CHECK(bob->shares.at("ACME").available() == 6);
+    CHECK(bob->shares.at("ACME").reserved() == 0);
+}
+
+TEST_CASE("A filled order is closed, and a partly filled one keeps its remainder") {
+    TestExchange t;
+    setUp(t);
+    t.exchange.submit(limitOrder(kBob, "b-1", OrderSide::SELL, 10050, 4));
+
+    t.exchange.submit(limitOrder(kAlice, "a-1", OrderSide::BUY, 10100, 10));
+
+    CHECK(t.exchange.openOrders(kBob).empty());     // all 4 sold
+    auto orders = t.exchange.openOrders(kAlice);
+    REQUIRE(orders.size() == 1);
+    CHECK(orders[0].id == 2);
+    CHECK(orders[0].original == 10);
+    CHECK(orders[0].remaining == 6);
+    CHECK(orders[0].reserved == 60600);             // 6 shares at her 101.00 limit
+}
+
+TEST_CASE("A trade updates the market's last price, volume and best prices") {
+    TestExchange t;
+    setUp(t);
+    t.exchange.submit(limitOrder(kBob, "b-1", OrderSide::SELL, 10050, 4));
+
+    t.exchange.submit(limitOrder(kAlice, "a-1", OrderSide::BUY, 10100, 10));
+
+    auto market = t.exchange.markets()[0];
+    CHECK(market.lastPrice == Ticks{10050});
+    CHECK(market.volume == 4);
+    CHECK(market.bestBid == Ticks{10100});          // Alice's remaining 6
+    CHECK_FALSE(market.bestAsk.has_value());        // Bob's order is gone
+}
+
+TEST_CASE("A trade is announced: the maker, then the taker, then a public print") {
+    TestExchange t;
+    setUp(t);
+    t.exchange.submit(limitOrder(kBob, "b-1", OrderSide::SELL, 10050, 4));
+    t.events.clear();
+
+    t.exchange.submit(limitOrder(kAlice, "a-1", OrderSide::BUY, 10100, 10));
+
+    REQUIRE(t.events.size() == 4);
+
+    CHECK(t.events[0].audience == kAlice);
+    REQUIRE(isKind<OrderAccepted>(t.events[0]));
+    CHECK(bodyAs<OrderAccepted>(t.events[0]).order == 2);
+
+    // Bob's order was already waiting, so he is the maker.
+    CHECK(t.events[1].audience == kBob);
+    REQUIRE(isKind<OrderFilled>(t.events[1]));
+    const OrderFilled& makerFill = bodyAs<OrderFilled>(t.events[1]);
+    CHECK(makerFill.order == 1);
+    CHECK(makerFill.symbol == "ACME");
+    CHECK(makerFill.side == OrderSide::SELL);
+    CHECK(makerFill.price == 10050);
+    CHECK(makerFill.quantity == 4);
+    CHECK(makerFill.remaining == 0);
+    CHECK(makerFill.liquidity == Liquidity::MAKER);
+
+    // Alice's order arrived, so she is the taker.
+    CHECK(t.events[2].audience == kAlice);
+    REQUIRE(isKind<OrderFilled>(t.events[2]));
+    const OrderFilled& takerFill = bodyAs<OrderFilled>(t.events[2]);
+    CHECK(takerFill.order == 2);
+    CHECK(takerFill.side == OrderSide::BUY);
+    CHECK(takerFill.price == 10050);
+    CHECK(takerFill.quantity == 4);
+    CHECK(takerFill.remaining == 6);
+    CHECK(takerFill.liquidity == Liquidity::TAKER);
+
+    // Everyone sees the trade, with no names.
+    CHECK_FALSE(t.events[3].audience.has_value());
+    REQUIRE(isKind<TradePrint>(t.events[3]));
+    const TradePrint& print = bodyAs<TradePrint>(t.events[3]);
+    CHECK(print.symbol == "ACME");
+    CHECK(print.price == 10050);
+    CHECK(print.quantity == 4);
+    CHECK(print.aggressor == OrderSide::BUY);
+}
+
+TEST_CASE("A buy that is only partly filled by a big sell leaves the sell resting") {
+    TestExchange t;
+    setUp(t);
+    t.exchange.submit(limitOrder(kBob, "b-1", OrderSide::SELL, 10000, 5));          // 5 for sale
+
+    t.exchange.submit(limitOrder(kAlice, "a-1", OrderSide::BUY, 10200, 2));         // she wants 2
+
+    // Alice's order is filled completely and closed. She set aside 204.00, paid
+    // 200.00, and got the 4.00 difference back.
+    auto alice = t.exchange.account(kAlice);
+    CHECK(alice->cash.available() == 180000);
+    CHECK(alice->cash.reserved() == 0);
+    CHECK(alice->shares.at("ACME").available() == 2);
+    CHECK(t.exchange.openOrders(kAlice).empty());
+
+    // Bob's order still has 3 to sell, with 3 shares still set aside.
+    auto bob = t.exchange.account(kBob);
+    CHECK(bob->cash.available() == 20000);
+    CHECK(bob->shares.at("ACME").available() == 5);
+    CHECK(bob->shares.at("ACME").reserved() == 3);
+    auto orders = t.exchange.openOrders(kBob);
+    REQUIRE(orders.size() == 1);
+    CHECK(orders[0].original == 5);
+    CHECK(orders[0].remaining == 3);
+    CHECK(orders[0].reserved == 3);
+    CHECK(t.exchange.markets()[0].bestAsk == Ticks{10000});
+    CHECK_FALSE(t.exchange.findBrokenInvariant().has_value());
+}
+
+// ---------------------------------------------------------------------------------
+// Trading: a sell meets a resting buy
+
+TEST_CASE("A sell that meets a resting buy trades at the buyer's price") {
+    TestExchange t;
+    setUp(t);
+    t.exchange.submit(limitOrder(kAlice, "a-1", OrderSide::BUY, 10000, 10));        // rests
+    t.events.clear();
+
+    SubmitResult result = t.exchange.submit(limitOrder(kBob, "b-1", OrderSide::SELL, 9900, 4));
+
+    CHECK(result.status == OrderStatus::FILLED);
+    CHECK(result.filled == 4);
+    CHECK(result.remaining == 0);
+    REQUIRE(result.executions.size() == 1);
+    CHECK(result.executions[0].price == 10000);     // Alice was waiting at 100.00
+    CHECK(result.executions[0].quantity == 4);
+
+    auto bob = t.exchange.account(kBob);
+    CHECK(bob->cash.available() == 40000);          // better than the 99.00 he asked for
+    CHECK(bob->shares.at("ACME").available() == 6);
+    CHECK(bob->shares.at("ACME").reserved() == 0);
+    CHECK(t.exchange.openOrders(kBob).empty());
+
+    // Alice's order was at her limit, so there is nothing to hand back.
+    auto alice = t.exchange.account(kAlice);
+    CHECK(alice->cash.available() == 100000);
+    CHECK(alice->cash.reserved() == 60000);         // 6 shares still wanted at 100.00
+    CHECK(alice->shares.at("ACME").available() == 4);
+    CHECK_FALSE(t.exchange.findBrokenInvariant().has_value());
+}
+
+TEST_CASE("When a sell arrives, the waiting buyer is the maker and the seller the taker") {
+    TestExchange t;
+    setUp(t);
+    t.exchange.submit(limitOrder(kAlice, "a-1", OrderSide::BUY, 10000, 10));
+    t.events.clear();
+
+    t.exchange.submit(limitOrder(kBob, "b-1", OrderSide::SELL, 9900, 4));
+
+    REQUIRE(t.events.size() == 4);
+    CHECK(isKind<OrderAccepted>(t.events[0]));
+    CHECK(t.events[1].audience == kAlice);
+    CHECK(bodyAs<OrderFilled>(t.events[1]).liquidity == Liquidity::MAKER);
+    CHECK(bodyAs<OrderFilled>(t.events[1]).remaining == 6);
+    CHECK(t.events[2].audience == kBob);
+    CHECK(bodyAs<OrderFilled>(t.events[2]).liquidity == Liquidity::TAKER);
+    CHECK(bodyAs<OrderFilled>(t.events[2]).remaining == 0);
+    CHECK(bodyAs<TradePrint>(t.events[3]).aggressor == OrderSide::SELL);
+}
+
+// ---------------------------------------------------------------------------------
+// Trading: one order meets several
+
+TEST_CASE("A big buy works through the cheapest sells first, at each one's own price") {
+    TestExchange t;
+    setUp(t);
+    t.exchange.submit(limitOrder(kBob, "b-1", OrderSide::SELL, 10000, 3));
+    t.exchange.submit(limitOrder(kBob, "b-2", OrderSide::SELL, 10100, 5));
+
+    SubmitResult result = t.exchange.submit(limitOrder(kAlice, "a-1", OrderSide::BUY, 10200, 8));
+
+    CHECK(result.status == OrderStatus::FILLED);
+    CHECK(result.filled == 8);
+    CHECK(result.remaining == 0);
+    REQUIRE(result.executions.size() == 2);
+    CHECK(result.executions[0].price == 10000);
+    CHECK(result.executions[0].quantity == 3);
+    CHECK(result.executions[1].price == 10100);
+    CHECK(result.executions[1].quantity == 5);
+}
+
+TEST_CASE("After a buy works through several sells, every price difference comes back") {
+    TestExchange t;
+    setUp(t);
+    t.exchange.submit(limitOrder(kBob, "b-1", OrderSide::SELL, 10000, 3));
+    t.exchange.submit(limitOrder(kBob, "b-2", OrderSide::SELL, 10100, 5));
+
+    t.exchange.submit(limitOrder(kAlice, "a-1", OrderSide::BUY, 10200, 8));
+
+    // She set aside 8 x 102.00 = 816.00. She paid 300.00 + 505.00 = 805.00, and
+    // got back 6.00 + 5.00 for paying under her limit. Nothing is left set aside.
+    auto alice = t.exchange.account(kAlice);
+    CHECK(alice->cash.available() == 119500);
+    CHECK(alice->cash.reserved() == 0);
+    CHECK(alice->shares.at("ACME").available() == 8);
+
+    auto bob = t.exchange.account(kBob);
+    CHECK(bob->cash.available() == 80500);
+    CHECK(bob->shares.at("ACME").available() == 2);
+    CHECK(bob->shares.at("ACME").reserved() == 0);
+
+    CHECK(t.exchange.openOrders(kAlice).empty());
+    CHECK(t.exchange.openOrders(kBob).empty());
+    CHECK_FALSE(t.exchange.findBrokenInvariant().has_value());
+}
+
+TEST_CASE("Each trade of a big order is announced in turn") {
+    TestExchange t;
+    setUp(t);
+    t.exchange.submit(limitOrder(kBob, "b-1", OrderSide::SELL, 10000, 3));
+    t.exchange.submit(limitOrder(kBob, "b-2", OrderSide::SELL, 10100, 5));
+    t.events.clear();
+
+    t.exchange.submit(limitOrder(kAlice, "a-1", OrderSide::BUY, 10200, 8));
+
+    // One OrderAccepted, then three events for each of the two trades.
+    REQUIRE(t.events.size() == 7);
+    CHECK(isKind<OrderAccepted>(t.events[0]));
+
+    CHECK(t.events[1].audience == kBob);
+    CHECK(bodyAs<OrderFilled>(t.events[1]).price == 10000);
+    CHECK(t.events[2].audience == kAlice);
+    CHECK(bodyAs<OrderFilled>(t.events[2]).remaining == 5);      // 5 of her 8 still to fill
+    CHECK(isKind<TradePrint>(t.events[3]));
+
+    CHECK(t.events[4].audience == kBob);
+    CHECK(bodyAs<OrderFilled>(t.events[4]).price == 10100);
+    CHECK(t.events[5].audience == kAlice);
+    CHECK(bodyAs<OrderFilled>(t.events[5]).remaining == 0);
+    CHECK(isKind<TradePrint>(t.events[6]));
+}
+
+TEST_CASE("Orders at the same price trade in the order they arrived") {
+    TestExchange t;
+    setUp(t);
+    t.exchange.openAccount(OpenAccount{"carol"});                       // account 3
+    t.exchange.depositShares(DepositShares{3, "ACME", 5});
+    t.exchange.submit(limitOrder(kBob, "b-1", OrderSide::SELL, 10000, 3));   // first
+    t.exchange.submit(limitOrder(3, "c-1", OrderSide::SELL, 10000, 3));      // second
+
+    SubmitResult result = t.exchange.submit(limitOrder(kAlice, "a-1", OrderSide::BUY, 10000, 3));
+
+    REQUIRE(result.executions.size() == 1);
+    CHECK(t.exchange.account(kBob)->cash.available() == 30000);         // Bob was first
+    CHECK(t.exchange.account(3)->cash.available() == 0);
+    CHECK(t.exchange.openOrders(kBob).empty());
+    CHECK(t.exchange.openOrders(3).size() == 1);                        // Carol still waits
+}
+
+// ---------------------------------------------------------------------------------
+// Trading: retries and self-trades
+
+TEST_CASE("A retry of an order that traded gets the same reply and trades nothing more") {
+    TestExchange t;
+    setUp(t);
+    t.exchange.submit(limitOrder(kBob, "b-1", OrderSide::SELL, 10050, 4));
+    SubmitOrder order = limitOrder(kAlice, "a-1", OrderSide::BUY, 10100, 10);
+    SubmitResult first = t.exchange.submit(order);
+    t.events.clear();
+
+    SubmitResult again = t.exchange.submit(order);
+
+    CHECK(again.duplicate);
+    CHECK(again.filled == first.filled);
+    CHECK(again.remaining == first.remaining);
+    REQUIRE(again.executions.size() == 1);
+    CHECK(again.executions[0].price == 10050);
+    CHECK(t.events.empty());
+    CHECK(t.exchange.account(kBob)->cash.available() == 40200);         // paid once only
+    CHECK(t.exchange.markets()[0].volume == 4);
+}
+
+TEST_CASE("A trader can trade with herself and the books still add up") {
+    TestExchange t;
+    setUp(t);
+    t.exchange.depositShares(DepositShares{kAlice, "ACME", 10});
+    t.exchange.submit(limitOrder(kAlice, "a-1", OrderSide::SELL, 10000, 5));
+    t.events.clear();
+
+    SubmitResult result = t.exchange.submit(limitOrder(kAlice, "a-2", OrderSide::BUY, 10000, 5));
+
+    CHECK(result.status == OrderStatus::FILLED);
+    auto alice = t.exchange.account(kAlice);
+    CHECK(alice->cash.available() == 200000);                           // paid herself
+    CHECK(alice->cash.reserved() == 0);
+    CHECK(alice->shares.at("ACME").available() == 10);
+    CHECK(alice->shares.at("ACME").reserved() == 0);
+    CHECK(t.exchange.openOrders(kAlice).empty());
+    CHECK(t.exchange.markets()[0].volume == 5);                         // it still counts
+    CHECK_FALSE(t.exchange.findBrokenInvariant().has_value());
+
+    // Alice is told twice, once as the maker and once as the taker.
+    REQUIRE(t.events.size() == 4);
+    CHECK(t.events[1].audience == kAlice);
+    CHECK(t.events[2].audience == kAlice);
+}
+
+// ---------------------------------------------------------------------------------
+// Recent trades
+
+TEST_CASE("recentTrades lists public trades newest first, without any names") {
+    TestExchange t;
+    setUp(t);
+    t.exchange.submit(limitOrder(kBob, "b-1", OrderSide::SELL, 10000, 3));
+    t.exchange.submit(limitOrder(kBob, "b-2", OrderSide::SELL, 10100, 5));
+    t.exchange.submit(limitOrder(kAlice, "a-1", OrderSide::BUY, 10200, 8));
+
+    auto trades = t.exchange.recentTrades("ACME", 10);
+
+    REQUIRE(trades.size() == 2);
+    CHECK(trades[0].price == 10100);                // the later trade first
+    CHECK(trades[0].quantity == 5);
+    CHECK(trades[0].aggressor == OrderSide::BUY);
+    CHECK(trades[1].price == 10000);
+    CHECK(trades[1].quantity == 3);
+}
+
+TEST_CASE("recentTrades honours its limit, and an unknown symbol has none") {
+    TestExchange t;
+    setUp(t);
+    t.exchange.submit(limitOrder(kBob, "b-1", OrderSide::SELL, 10000, 3));
+    t.exchange.submit(limitOrder(kBob, "b-2", OrderSide::SELL, 10100, 5));
+    t.exchange.submit(limitOrder(kAlice, "a-1", OrderSide::BUY, 10200, 8));
+
+    auto latest = t.exchange.recentTrades("ACME", 1);
+
+    REQUIRE(latest.size() == 1);
+    CHECK(latest[0].price == 10100);
+    CHECK(t.exchange.recentTrades("ACME", 0).empty());
+    CHECK(t.exchange.recentTrades("ZZZ", 10).empty());
+}
+
+TEST_CASE("Only the latest trades are kept for each market") {
+    TestExchange t;
+    setUp(t);
+    t.exchange.depositCash(DepositCash{kAlice, 20000000});
+    t.exchange.depositShares(DepositShares{kBob, "ACME", 2000});
+    const size_t total = kMaxRecentTrades + 5;
+    for (size_t i = 0; i < total; ++i) {
+        const Ticks price = 10000 + static_cast<Ticks>(i);      // a different price each time
+        t.exchange.submit(limitOrder(kBob, "b-" + std::to_string(i), OrderSide::SELL, price, 1));
+        t.exchange.submit(limitOrder(kAlice, "a-" + std::to_string(i), OrderSide::BUY, price, 1));
+    }
+
+    auto trades = t.exchange.recentTrades("ACME", total);
+
+    REQUIRE(trades.size() == kMaxRecentTrades);
+    CHECK(trades.front().price == 10000 + static_cast<Ticks>(total - 1));    // the newest
+    CHECK(trades.back().price == 10005);                                      // the first 5 are gone
+    CHECK(t.exchange.markets()[0].volume == static_cast<Quantity>(total));   // volume counts them all
+    CHECK_FALSE(t.exchange.findBrokenInvariant().has_value());
+}
+
+// ---------------------------------------------------------------------------------
+// A whole story
+
+TEST_CASE("Story: Bob sells 4, Alice buys 10, and the money adds up at every step") {
+    TestExchange t;
+    setUp(t);
+    REQUIRE(totalCash(t) == 200000);
+    REQUIRE(totalShares(t) == 10);
+
+    // Bob offers 4 at 100.50: 4 of his 10 shares are set aside.
+    t.exchange.submit(limitOrder(kBob, "b-1", OrderSide::SELL, 10050, 4));
+    CHECK(t.exchange.account(kBob)->shares.at("ACME").available() == 6);
+    CHECK(t.exchange.account(kBob)->shares.at("ACME").reserved() == 4);
+    CHECK(totalCash(t) == 200000);
+    CHECK(totalShares(t) == 10);
+
+    // Alice bids for 10 at up to 101.00. 4 trade at 100.50 and 6 rest.
+    t.exchange.submit(limitOrder(kAlice, "a-1", OrderSide::BUY, 10100, 10));
+    auto alice = t.exchange.account(kAlice);
+    auto bob = t.exchange.account(kBob);
+    CHECK(alice->cash.available() == 99200);                            // 992.00
+    CHECK(alice->cash.reserved() == 60600);                             // 606.00
+    CHECK(alice->shares.at("ACME").total() == 4);
+    CHECK(bob->cash.available() == 40200);                              // 402.00
+    CHECK(bob->shares.at("ACME").available() == 6);
+    CHECK(bob->shares.at("ACME").reserved() == 0);
+    CHECK(totalCash(t) == 200000);                                       // nothing created or lost
+    CHECK(totalShares(t) == 10);
     CHECK_FALSE(t.exchange.findBrokenInvariant().has_value());
 }

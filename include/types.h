@@ -34,4 +34,5 @@ inline constexpr int64_t  kMaxTotalSupply = 1'000'000'000'000'000'000;  // all c
 inline constexpr size_t   kMaxOpenOrders  = 200;          // per account
 inline constexpr size_t   kMaxSymbolLength = 8;          // characters in a symbol
 inline constexpr size_t   kMaxClientIdLength = 64;        // characters in a client order ID
+inline constexpr size_t   kMaxRecentTrades   = 1000;      // public trades kept per market
 

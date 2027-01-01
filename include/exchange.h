@@ -142,12 +142,15 @@ public:
             throw std::logic_error("the order book refused a validated order");
         }
         market.book.drainTrades(tradeBuffer_);
-        if (!tradeBuffer_.empty()) {
-            throw std::logic_error("orders that trade are not built yet");
+
+        // Settle each trade: move the cash and shares, and announce it.
+        SubmitResult result;
+        for (const Trade& trade : tradeBuffer_) {
+            settle(trade, id, request.symbol);
+            result.executions.push_back(Execution{trade.price, trade.quantity});
         }
 
         // Reply, and remember the order so that a retry can be answered again.
-        SubmitResult result;
         result.order = id;
         result.status = added.orderStatus;
         result.filled = added.filledQty;
@@ -264,7 +267,16 @@ public:
                                           size_t levels) const;
 
     // The latest public trades in a market, newest first.
-    std::vector<TradePrint> recentTrades(const Symbol& symbol, size_t limit) const;
+    std::vector<TradePrint> recentTrades(const Symbol& symbol, size_t limit) const {
+        std::vector<TradePrint> trades;
+        if (markets_.count(symbol) == 0) return trades;
+
+        const std::deque<TradePrint>& all = markets_.at(symbol).recentTrades;
+        for (size_t i = all.size(); i > 0 && trades.size() < limit; --i) {
+            trades.push_back(all[i - 1]);       // the newest is at the back
+        }
+        return trades;
+    }
 
     // One account's balances, or nothing if there is no such account.
     std::optional<AccountSnapshot> account(AccountId id) const {
@@ -350,6 +362,19 @@ public:
             }
             if (owner->openOrderIds().count(orderId) == 0) {
                 return which + " is not in its account's list of open orders";
+            }
+            if (order.remaining < 1 || order.remaining > order.original) {
+                return which + " has " + std::to_string(order.remaining) +
+                       " left, which is not between 1 and its original quantity";
+            }
+            if (order.type == OrderType::LIMIT) {
+                const int64_t expected = (order.side == OrderSide::BUY)
+                                             ? order.limitPrice * order.remaining
+                                             : order.remaining;
+                if (order.reserved != expected) {
+                    return which + " has " + std::to_string(order.reserved) +
+                           " set aside but should have " + std::to_string(expected);
+                }
             }
             if (order.side == OrderSide::BUY) {
                 cashReservedForOrders[order.account] += order.reserved;
@@ -458,13 +483,91 @@ private:
 
     // Move cash and shares between the two traders of one trade, and announce it.
     // `taker` is the order that arrived and caused the trade.
-    void settle(const Trade& trade, OrderId taker, const Symbol& symbol);
+    void settle(const Trade& trade, OrderId taker, const Symbol& symbol) {
+        OpenOrder& buy = openOrders_.at(trade.buyOrderID);
+        OpenOrder& sell = openOrders_.at(trade.sellOrderID);
+        Account& buyer = accounts_.at(buy.account);
+        Account& seller = accounts_.at(sell.account);
+        const Ticks price = trade.price;
+        const Quantity quantity = trade.quantity;
+
+        // The cash moves from the buyer to the seller. A limit buy reserved its own
+        // limit price for every share, so the buyer gets back the difference if the
+        // trade was at a better price.
+        buyer.cash().spendReserved(price * quantity);
+        if (buy.type == OrderType::LIMIT) {
+            buyer.cash().release((buy.limitPrice - price) * quantity);
+        }
+        seller.cash().credit(price * quantity);
+
+        // The shares move from the seller to the buyer.
+        seller.shares(symbol).spendReserved(quantity);
+        buyer.shares(symbol).credit(quantity);
+
+        applyFill(buy, price, quantity);
+        applyFill(sell, price, quantity);
+
+        // Announce it: the maker (the order that was waiting), the taker (the order
+        // that arrived), and then everyone.
+        const bool takerIsBuyer = (trade.buyOrderID == taker);
+        const OpenOrder& maker = takerIsBuyer ? sell : buy;
+        const OpenOrder& arrived = takerIsBuyer ? buy : sell;
+        emit(maker.account,
+             OrderFilled{maker.id, symbol, maker.side, price, quantity,
+                         maker.remaining, Liquidity::MAKER});
+        emit(arrived.account, OrderFilled{arrived.id, symbol, arrived.side, price,
+                                          quantity, arrived.remaining,
+                                          Liquidity::TAKER});
+        const TradePrint print{symbol, price, quantity, arrived.side};
+        emit(std::nullopt, print);
+
+        // Update the market.
+        Market& market = markets_.at(symbol);
+        market.lastPrice = price;
+        market.volume += quantity;
+        market.recentTrades.push_back(print);
+        if (market.recentTrades.size() > kMaxRecentTrades) {
+            market.recentTrades.pop_front();
+        }
+
+        // Close any order with nothing left. This is done last, because closing an
+        // order removes it, and `buy` and `sell` refer to the orders themselves.
+        const bool buyDone = (buy.remaining == 0);
+        const bool sellDone = (sell.remaining == 0);
+        if (buyDone) closeOrder(trade.buyOrderID);
+        if (sellDone) closeOrder(trade.sellOrderID);
+    }
 
     // Reduce an order's remaining and reserved amounts after a trade.
-    void applyFill(OpenOrder& order, Ticks price, Quantity quantity);
+    void applyFill(OpenOrder& order, Ticks price, Quantity quantity) {
+        order.remaining -= quantity;
+
+        // How much of the reservation this fill used up.
+        if (order.side == OrderSide::SELL) {
+            order.reserved -= quantity;                   // shares
+        } else if (order.type == OrderType::LIMIT) {
+            // A limit buy reserved its limit price for every share: the price paid
+            // plus the difference handed back.
+            order.reserved -= order.limitPrice * quantity;
+        } else {
+            // A market buy reserved exactly what it cost.
+            order.reserved -= price * quantity;
+        }
+    }
 
     // Release whatever is still set aside for an order and forget the order.
-    void closeOrder(OrderId id);
+    void closeOrder(OrderId id) {
+        const OpenOrder& order = openOrders_.at(id);
+        Account& owner = accounts_.at(order.account);
+
+        if (order.side == OrderSide::BUY) {
+            owner.cash().release(order.reserved);
+        } else {
+            owner.shares(order.symbol).release(order.reserved);
+        }
+        owner.removeOpenOrder(id);
+        openOrders_.erase(id);
+    }
 
     // Tell the event function. An empty audience means the event is public.
     void emit(std::optional<AccountId> audience, EventBody body) {
