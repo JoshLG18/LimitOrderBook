@@ -239,12 +239,15 @@ struct HaltChanged {
 
 // One item of the numbered news feed. Events contain no clock time, because a time
 // would differ from run to run and break replay. The daemon adds one separately.
+using EventBody = std::variant<OrderAccepted, OrderRejected, OrderFilled,
+                               OrderCancelled, Deposited, TradePrint, SymbolAdded,
+                               HaltChanged>;
+
 struct Event {
     SeqNo seq;                           // 1, 2, 3, ... with no gaps
 
     // The one account that may see it, or empty if it is public.
     std::optional<AccountId> audience;
 
-    std::variant<OrderAccepted, OrderRejected, OrderFilled, OrderCancelled,
-                 Deposited, TradePrint, SymbolAdded, HaltChanged> body;
+    EventBody body;
 };
