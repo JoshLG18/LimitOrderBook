@@ -1,20 +1,30 @@
-// ----- Balance: one asset, split into available and reserved ---------------------
+// ----- Balance and Account: one trader's money and open orders -------------------
 // ---------------------------------------------------------------------------------
-// Used by:  Account (added to this file next) will hold one Balance for cash and
-//           one Balance per symbol for shares. The Exchange will move money
-//           through it when an order is placed, when a trade settles and when an
-//           order is cancelled. tests/balance_tests.cpp will test it.
+// Used by:  The Exchange will keep one Account per trader in a map, keyed by
+//           account number. It will use an Account to find a trader's balances when
+//           an order is placed or a trade settles, and to keep track of which
+//           orders are open. tests/balance_tests.cpp and tests/account_tests.cpp
+//           test them.
 //
-// Function: Tracks how much of ONE thing a trader has, either cash or the shares of
-//           one symbol. The amount is split into two piles: available (free to use)
-//           and reserved (promised to an open order). Money only moves through four
-//           methods, so a money bug can only come from four places.
+// Function: Balance tracks how much of ONE thing a trader has, either cash or the
+//           shares of one symbol. The amount is split into two piles: available
+//           (free to use) and reserved (promised to an open order). Money only
+//           moves through four methods, so a money bug can only come from four
+//           places. Account is everything the exchange knows about one trader:
+//           their account number, name, cash Balance, one Balance per symbol for
+//           shares, and the IDs of their open orders. It keeps the records and
+//           never decides whether an order is valid.
 // ---------------------------------------------------------------------------------
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <map>
+#include <set>
 #include <stdexcept>
+#include <string>
+#include <utility>
 
 #include "types.h"
 
@@ -96,4 +106,82 @@ private:
     static void requireNotNegative(int64_t amount) {
         if (amount < 0) throw std::logic_error("amount must not be negative");
     }
+};
+
+// ---------------------------------------------------------------------------------
+// Account
+
+class Account {
+public:
+    // -----------------------------------------------------------------------------
+    // Public: creating an account
+
+    // A new account starts with no cash, no shares and no open orders.
+    Account(AccountId id, std::string name) : id_(id), name_(std::move(name)) {}
+
+    // -----------------------------------------------------------------------------
+    // Public: who the account belongs to
+
+    // The account number, fixed when the account is created.
+    AccountId id() const { return id_; }
+
+    // A label for the trader, such as "alice".
+    const std::string& name() const { return name_; }
+
+    // -----------------------------------------------------------------------------
+    // Public: the balances
+    //
+    // These hand back the Balance itself, so the exchange can call credit, reserve,
+    // release and spendReserved on it. The Balance enforces the money rules.
+
+    // The trader's cash.
+    Balance& cash() { return cash_; }
+    const Balance& cash() const { return cash_; }
+
+    // The trader's shares of one symbol. The first time a symbol is asked for, an
+    // empty Balance is created for it, so no set-up step is needed.
+    Balance& shares(const Symbol& symbol) { return shares_[symbol]; }
+
+    // Every symbol the trader has held shares of, in alphabetical order.
+    const std::map<Symbol, Balance>& allShares() const { return shares_; }
+
+    // -----------------------------------------------------------------------------
+    // Public: open orders
+    //
+    // The account only keeps the IDs of its live orders. The details of each order
+    // are kept by the exchange.
+
+    // Note that an order of this trader's is now live.
+    // Throws std::logic_error if that ID is already recorded.
+    void addOpenOrder(OrderId id) {
+        if (openOrders_.count(id) > 0) {
+            throw std::logic_error("order is already recorded as open");
+        }
+        openOrders_.insert(id);
+    }
+
+    // Note that an order has finished or been cancelled.
+    // Throws std::logic_error if that ID is not recorded.
+    void removeOpenOrder(OrderId id) {
+        if (openOrders_.count(id) == 0) {
+            throw std::logic_error("order is not recorded as open");
+        }
+        openOrders_.erase(id);
+    }
+
+    // The IDs of the live orders, lowest first, which is oldest first.
+    const std::set<OrderId>& openOrderIds() const { return openOrders_; }
+
+    // How many live orders the trader has.
+    size_t openOrderCount() const { return openOrders_.size(); }
+
+private:
+    // -----------------------------------------------------------------------------
+    // Private: the records
+
+    AccountId id_;
+    std::string name_;
+    Balance cash_;
+    std::map<Symbol, Balance> shares_;
+    std::set<OrderId> openOrders_;
 };
