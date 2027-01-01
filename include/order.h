@@ -1,11 +1,24 @@
-#ifndef ORDER_H
-#define ORDER_H
+// ----- Order: the unit of trading, and fixed-point prices ------------------------
+// ---------------------------------------------------------------------------------
+// Used by:  include/orderbook.h and analytics.h include it. src/main.cpp builds
+//           orders from user input; the tests and the benchmark build them
+//           directly.
+//
+// Function: Defines the order side, type and status enums, the Order class (price
+//           in ticks, remaining and filled quantity, creation time) and
+//           toTicks/fromTicks, which convert between human prices and integer ticks
+//           (100 ticks = 1.00).
+// ---------------------------------------------------------------------------------
+
+#pragma once
 
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 
-// create types
+// ---------------------------------------------------------------------------------
+// Enums
+
 enum class OrderSide {BUY, SELL};
 enum class OrderType {LIMIT, MARKET};
 enum class OrderStatus {
@@ -14,6 +27,9 @@ enum class OrderStatus {
     FILLED,
     CANCELLED
 };
+
+// ---------------------------------------------------------------------------------
+// Fixed-point prices
 
 static constexpr int64_t TICK_DIVISOR = 100; // constant which is the number to multiply the price by to get the correct rep
 
@@ -27,7 +43,9 @@ inline double fromTicks(int64_t ticks){ // -> machine to human readable
     return static_cast<double>(ticks) / TICK_DIVISOR;
 }
 
-// Create a class to represent an order
+// ---------------------------------------------------------------------------------
+// Order
+
 class Order {
 public:
     int id;
@@ -51,5 +69,3 @@ public:
           timestamp(std::chrono::duration_cast<std::chrono::nanoseconds>(
               std::chrono::high_resolution_clock::now().time_since_epoch())) {}
 };
-
-#endif

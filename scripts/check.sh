@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# Build and test the project the way a CI server would, locally.
+# ----- Local build and test check -------------------------------------------------
+# ----------------------------------------------------------------------------------
+# Used by:  run by hand before every commit (see AGENTS.md). There is no hosted CI.
 #
-#   scripts/check.sh            plain Release, then address + undefined-behaviour sanitizers
-#   scripts/check.sh --tsan     also run the thread sanitizer (needs the daemon tests)
-#
-# Each configuration builds in its own directory under build-check/, so reruns are incremental.
-# Exits non-zero on the first failure.
+# Function: Builds and tests the project plainly, then again under the address and
+#           undefined-behaviour sanitizers. `--tsan` adds the thread sanitizer once
+#           the daemon exists. Each configuration builds in its own directory under
+#           build-check/. Exits non-zero on the first failure.
+# ----------------------------------------------------------------------------------
+
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -16,7 +19,7 @@ run_tsan=0
 for arg in "$@"; do
     case "$arg" in
         --tsan) run_tsan=1 ;;
-        -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,/^$/p' "$0"; exit 0 ;;
         *) echo "unknown option: $arg" >&2; exit 2 ;;
     esac
 done
