@@ -284,7 +284,7 @@ Existing data structures, unchanged:
 
 > **In plain terms:** this is the heart of the project. A trader sends a **command**, the `Exchange` changes some **balances** and **orders**, and it reports what happened as a **result** (the direct reply) and **events** (news for everyone affected). The subsections below cover each of those in turn, ending with the `Exchange` class that ties them together.
 
-Files: `include/account.h`, `include/commands.h`, `include/events.h`, `include/exchange.h`, `src/exchange.cpp`
+Files: `include/account.h`, `include/messages.h`, `include/exchange.h`, `src/exchange.cpp`
 
 ### 6.1 `Balance`
 
@@ -995,7 +995,7 @@ Checks run locally with `scripts/check.sh`, which builds and tests with and with
 
 ```
 include/   order.h  trade.h  orderbook.h  analytics.h          existing
-           types.h  account.h  commands.h  events.h  exchange.h
+           types.h  account.h  messages.h  exchange.h
            daemon/
 src/       main.cpp (existing CLI)  exchange.cpp  daemon/
 apps/      exchanged.cpp  replay.cpp
