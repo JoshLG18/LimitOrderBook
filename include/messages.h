@@ -1,18 +1,20 @@
-// ----- Messages: what goes into the exchange and what comes back -----------------
+// ----- Messages: requests, replies and announcements -----------------------------
 // ---------------------------------------------------------------------------------
 // Used by:  The HTTP server will build a SubmitOrder or CancelOrder from each
 //           trader's request and turn the reply back into JSON. The admin commands
 //           will come from the config file and the daemon's own console, never from
 //           the network. The Exchange will carry out each command and return its
-//           result, and the command log will save every command before it runs, so
-//           that replaying the log repeats them in order.
+//           result, and will announce what happened as events. The command log will
+//           save every command before it runs, so that replaying the log repeats
+//           them in order, and the event store will keep each trader's private
+//           events until they ask for them.
 //
-// Function: One small record for each kind of request (a command) and for each kind
-//           of reply (a result). They are plain data with no behaviour, so a
-//           command can be saved to a file and read back unchanged. Command is
-//           "exactly one of the seven requests", and CommandResult is "exactly one
-//           of the three replies". A refused request is a normal reply, not an
-//           error.
+// Function: One small record for each kind of request (a command), reply (a result)
+//           and announcement (an event). They are plain data with no behaviour, so
+//           a command can be saved to a file and read back unchanged. Command is
+//           "exactly one of the seven requests", CommandResult is "exactly one of
+//           the three replies" and an Event holds exactly one of eight kinds of
+//           news. A refused request is a normal reply, not an error.
 // ---------------------------------------------------------------------------------
 
 #pragma once
@@ -165,3 +167,84 @@ struct AdminResult {
 
 // Exactly one of the three replies above.
 using CommandResult = std::variant<SubmitResult, CancelResult, AdminResult>;
+
+// ---------------------------------------------------------------------------------
+// Events
+
+// Whether an order was already waiting in the book (the maker) or arrived and
+// traded against it (the taker).
+enum class Liquidity { MAKER, TAKER };
+
+// Why an order was cancelled.
+enum class CancelReason {
+    REQUESTED,           // the trader asked for it
+    MARKET_REMAINDER     // a market order that could not be filled completely
+};
+
+// Private to the trader: their order was accepted.
+struct OrderAccepted {
+    OrderId order;
+    SubmitOrder request;
+};
+
+// Private to the trader: their order was refused.
+struct OrderRejected {
+    SubmitOrder request;
+    Reject reject;
+};
+
+// Private to the trader: some or all of their order traded. Each side of a trade
+// gets its own OrderFilled, and each sees only its own.
+struct OrderFilled {
+    OrderId order;
+    Symbol symbol;
+    OrderSide side;
+    Ticks price;
+    Quantity quantity;      // how many shares traded this time
+    Quantity remaining;     // how many are still to trade
+    Liquidity liquidity;
+};
+
+// Private to the trader: their order was cancelled.
+struct OrderCancelled {
+    OrderId order;
+    Symbol symbol;
+    Quantity quantity;      // how many shares had not traded
+    CancelReason reason;
+};
+
+// Private to the trader: money or shares were added to their account.
+struct Deposited {
+    std::optional<Symbol> symbol;    // empty means cash
+    int64_t amount;
+};
+
+// Public: a trade happened. It never names the traders or their orders.
+struct TradePrint {
+    Symbol symbol;
+    Ticks price;
+    Quantity quantity;
+    OrderSide aggressor;    // the side of the order that arrived and took the trade
+};
+
+// Public: a new market was started.
+struct SymbolAdded {
+    Symbol symbol;
+};
+
+// Public: trading was paused or resumed.
+struct HaltChanged {
+    bool halted;
+};
+
+// One item of the numbered news feed. Events contain no clock time, because a time
+// would differ from run to run and break replay. The daemon adds one separately.
+struct Event {
+    SeqNo seq;                           // 1, 2, 3, ... with no gaps
+
+    // The one account that may see it, or empty if it is public.
+    std::optional<AccountId> audience;
+
+    std::variant<OrderAccepted, OrderRejected, OrderFilled, OrderCancelled,
+                 Deposited, TradePrint, SymbolAdded, HaltChanged> body;
+};
