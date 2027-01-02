@@ -23,6 +23,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "account.h"
@@ -89,7 +90,31 @@ public:
 
     // Carries out any command by calling the matching method below. The command log
     // and replay use this, because they hold commands as data.
-    CommandResult apply(const Command& command);
+    CommandResult apply(const Command& command) {
+        if (const auto* submitOrder = std::get_if<SubmitOrder>(&command)) {
+            return submit(*submitOrder);
+        }
+        if (const auto* cancelOrder = std::get_if<CancelOrder>(&command)) {
+            return cancel(*cancelOrder);
+        }
+        if (const auto* openAccountCommand = std::get_if<OpenAccount>(&command)) {
+            return openAccount(*openAccountCommand);
+        }
+        if (const auto* depositCashCommand = std::get_if<DepositCash>(&command)) {
+            return depositCash(*depositCashCommand);
+        }
+        if (const auto* depositSharesCommand =
+                std::get_if<DepositShares>(&command)) {
+            return depositShares(*depositSharesCommand);
+        }
+        if (const auto* addSymbolCommand = std::get_if<AddSymbol>(&command)) {
+            return addSymbol(*addSymbolCommand);
+        }
+        if (const auto* setHaltedCommand = std::get_if<SetHalted>(&command)) {
+            return setHalted(*setHaltedCommand);
+        }
+        throw std::logic_error("apply was given a command it does not handle");
+    }
 
     // Place an order: check it, set money aside, match it, settle the trades.
     SubmitResult submit(const SubmitOrder& request) {
@@ -305,7 +330,10 @@ public:
     // The best price levels on each side of a market, or nothing if the symbol is
     // unknown.
     std::optional<OrderBook::Depth> depth(const Symbol& symbol,
-                                          size_t levels) const;
+                                          size_t levels) const {
+        if (markets_.count(symbol) == 0) return std::nullopt;
+        return markets_.at(symbol).book.depth(levels);
+    }
 
     // The latest public trades in a market, newest first.
     std::vector<TradePrint> recentTrades(const Symbol& symbol, size_t limit) const {
