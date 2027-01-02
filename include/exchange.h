@@ -169,7 +169,39 @@ public:
     }
 
     // Cancel a resting order and release what was set aside for it.
-    CancelResult cancel(const CancelOrder& request);
+    CancelResult cancel(const CancelOrder& request) {
+        if (findAccount(request.account) == nullptr) {
+            return cancelRefusal(RejectReason::UNKNOWN_ACCOUNT);
+        }
+
+        // An order that is missing and an order that belongs to someone else get
+        // the same reason, so a trader cannot find out which order numbers are in
+        // use.
+        if (openOrders_.count(request.order) == 0) {
+            return cancelRefusal(RejectReason::UNKNOWN_ORDER);
+        }
+        const OpenOrder& order = openOrders_.at(request.order);
+        if (order.account != request.account) {
+            return cancelRefusal(RejectReason::UNKNOWN_ORDER);
+        }
+
+        // Take it out of the book. Every open order is resting there, so this
+        // cannot fail except through a bug.
+        if (!markets_.at(order.symbol).book.cancelOrder(request.order)) {
+            throw std::logic_error("an open order was not in the order book");
+        }
+
+        // Tell the trader, then release what was set aside and forget the order.
+        // This is done in this order because closing the order erases it.
+        const Quantity cancelled = order.remaining;
+        emit(request.account, OrderCancelled{request.order, order.symbol, cancelled,
+                                             CancelReason::REQUESTED});
+        closeOrder(request.order);
+
+        CancelResult result;
+        result.cancelled = cancelled;
+        return result;
+    }
 
     // Administrator commands.
 
@@ -395,6 +427,30 @@ public:
                 sharesReservedForOrders[key] += order.reserved;
             }
         }
+
+        // Every open order is resting in its market's book, and the book holds
+        // nothing else.
+        std::map<Symbol, size_t> openOrdersInMarket;
+        for (const auto& [orderId, order] : openOrders_) {
+            if (markets_.count(order.symbol) == 0) {
+                return "order " + std::to_string(orderId) +
+                       " is in a market that does not exist";
+            }
+            if (!markets_.at(order.symbol).book.hasOrder(orderId)) {
+                return "order " + std::to_string(orderId) +
+                       " is open but not in the order book";
+            }
+            ++openOrdersInMarket[order.symbol];
+        }
+        for (const auto& [symbol, market] : markets_) {
+            if (market.book.restingOrderCount() != openOrdersInMarket[symbol]) {
+                return "the " + symbol + " order book holds " +
+                       std::to_string(market.book.restingOrderCount()) +
+                       " orders but " + std::to_string(openOrdersInMarket[symbol]) +
+                       " are open";
+            }
+        }
+
         for (const auto& [id, account] : accounts_) {
             const std::string who = "account " + std::to_string(id);
 
@@ -620,6 +676,14 @@ private:
 
         SubmitResult result;
         result.reject = reject;
+        return result;
+    }
+
+    // A reply for a cancel that was refused. A cancel has no order request to put
+    // in an OrderRejected, so nothing is announced.
+    static CancelResult cancelRefusal(RejectReason reason) {
+        CancelResult result;
+        result.reject = Reject{reason};
         return result;
     }
 
