@@ -478,6 +478,17 @@ public:
                        " are open";
             }
         }
+        // Nothing in a book can trade: the best buy is below the best sell.
+        for (const auto& [symbol, market] : markets_) {
+            const OrderBook::Depth top = market.book.depth(1);
+            if (!top.bids.empty() && !top.asks.empty() &&
+                top.bids.front().price >= top.asks.front().price) {
+                return "the " + symbol + " book is crossed: the best buy is " +
+                       std::to_string(top.bids.front().price) +
+                       " and the best sell is " +
+                       std::to_string(top.asks.front().price);
+            }
+        }
 
         for (const auto& [id, account] : accounts_) {
             const std::string who = "account " + std::to_string(id);
